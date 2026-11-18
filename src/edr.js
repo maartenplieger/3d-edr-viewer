@@ -141,35 +141,7 @@ function forEachValue(range, fn) {
       }
 }
 
-const isFrac = (v) => Math.abs(v - Math.round(v)) > 1e-3;
-
 const FILL_VALUE = -9999; // returned outside the model domain
-
-// Undoes the KNMI ×10 bug in one response, in place: in multi-level responses every level after
-// the first comes back multiplied by 10 (whole numbers only). Returns true when values changed.
-function fixScaleBug(json, mode) {
-  if (mode === 'off') return false;
-  let fixed = false;
-  for (const cov of coveragesOf(json)) {
-    for (const range of Object.values(cov.ranges)) {
-      const zi = range.axisNames.indexOf('z');
-      if (zi < 0 || range.shape[zi] < 2) continue;
-      if (mode === 'auto') {
-        let firstFrac = false, restFrac = false;
-        forEachValue(range, (k, j, i, v) => {
-          if (v > FILL_VALUE && isFrac(v)) k === 0 ? (firstFrac = true) : (restFrac = true);
-        });
-        if (!firstFrac || restFrac) continue;
-      }
-      const v = range.values;
-      forEachValue(range, (k, j, i, val, idx) => {
-        if (k > 0 && v[idx] != null && v[idx] > FILL_VALUE) v[idx] /= 10; // fill values are not scaled
-      });
-      fixed = true;
-    }
-  }
-  return fixed;
-}
 
 export const MAX_POINTS_PER_LEVEL = 100000; // 'auto' horizontal step keeps levels below this size
 
@@ -184,7 +156,6 @@ export const MAX_POINTS_PER_LEVEL = 100000; // 'auto' horizontal step keeps leve
  * level values to load, top first (e.g. model levels 1, 2, …, or pressure levels 300, 500, 850); `allLevels`
  * all values of the collection. A chunk of consecutive values is requested as a range (z=a/b), otherwise as a
  * list (z=a,b,c). Without `levels`: every `levelStep`-th integer level from levelFrom to levelTo.
- * fixScale ('auto' | 'on' | 'off') controls the per-response ×10 correction, see fixScaleBug.
  * angleParams: parameters that are directions in degrees; these are averaged as unit vectors.
  */
 const DEG = Math.PI / 180;
@@ -274,9 +245,16 @@ export async function loadCube(o, { signal, onProgress, onUrl } = {}) {
     }
   };
 
-  const size = Math.max(1, Math.round(o.levelsPerRequest) || levels.length);
+  // levelsPerRequest is the most levels in one request; the levels are spread evenly over the requests (22 levels
+  // with at most 8 per request: 8, 7, 7). The requests run in parallel and a server reads level after level, so
+  // the load takes as long as the largest request.
+  const perRequest = Math.max(1, Math.round(o.levelsPerRequest) || levels.length);
   const chunks = [];
-  for (let n = 0; n < levels.length; n += size) chunks.push(levels.slice(n, n + size));
+  for (let n = 0, left = Math.ceil(levels.length / perRequest); left > 0; left--) {
+    const size = Math.ceil((levels.length - n) / left);
+    chunks.push(levels.slice(n, n + size));
+    n += size;
+  }
   // A range (z=a/b) when the chunk is a consecutive run of the collection's levels, otherwise a list (z=a,b,c)
   const position = new Map(allLevels.map((l, n) => [l, n]));
   const consecutive = (c) => c.every((l, n) => n === 0 || position.get(l) === position.get(c[0]) + n);
@@ -286,11 +264,6 @@ export async function loadCube(o, { signal, onProgress, onUrl } = {}) {
     return c.join(',');
   };
   const req = (c) => buildCubeUrl({ ...o, params, z: zOf(c) });
-  let fixedResponses = 0;
-  const handle = (json, c) => {
-    if (fixScaleBug(json, o.fixScale)) fixedResponses++;
-    ingest(json, c[0]);
-  };
   onUrl?.(req(chunks[0]));
 
   if (chunks.length === 1) {
@@ -300,7 +273,7 @@ export async function loadCube(o, { signal, onProgress, onUrl } = {}) {
       onBytes: (loaded, total) => onProgress?.({ phase: 'downloading', done: loaded, total }),
     });
     onProgress?.({ phase: 'parsing' });
-    handle(json, chunks[0]);
+    ingest(json, chunks[0][0]);
   } else {
     const inner = new AbortController();
     const onAbort = () => inner.abort();
@@ -313,7 +286,7 @@ export async function loadCube(o, { signal, onProgress, onUrl } = {}) {
     const worker = async () => {
       while (next < chunks.length) {
         const c = chunks[next++];
-        handle(await fetchJSON(req(c), { signal: inner.signal }), c);
+        ingest(await fetchJSON(req(c), { signal: inner.signal }), c[0]);
         done += c.length;
         requestsDone++;
         progress();
@@ -342,6 +315,5 @@ export async function loadCube(o, { signal, onProgress, onUrl } = {}) {
   grid.requests = chunks.length;
   grid.valuesRead = valuesRead;
   grid.valuesMissing = valuesMissing;
-  grid.scaleFixed = fixedResponses;
   return grid;
 }

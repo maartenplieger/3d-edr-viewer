@@ -97,6 +97,11 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
   density are shader settings and follow the slider directly; streamline starting points follow once the slider
   settles. The view is only drawn when something changes, so an idle view costs almost nothing. If dragging the
   camera is still heavy, lower the volume *Quality* (ray-marching steps) or use a horizontal or vertical step.
+- **Shader programs.** three.js deletes a shader program when the last material using it is disposed. Building
+  the scene for another area or grid, or the base map arriving, disposes materials and makes the same kinds again,
+  so the same programs were compiled and linked again before the first frame of the new scene. The viewer keeps
+  every program it has used (there are only some tens of different ones), so only a kind of material that was not
+  shown before is compiled.
 - **Points read.** The HUD shows how many values were read from the server (grid × levels × parameters), how
   many of them had no data, and with a horizontal step how many points are shown after averaging.
 - **View controls.** The bar at the top left of the 3D view has the parameter and the time (changing either
@@ -180,6 +185,13 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
     (`https://meteocore.app.meteo.fi/edr`), wind speed on 13 pressure levels (1000–50 hPa) at their height,
     filled above 25 m/s (≈ 50 kt) with vertical scale ×15. The full domain at the native 2.5 km grid is over
     meteocore's limit of a million values per request, so the server resamples it to 300×300 points.
+  - *Jet stream – DINI sounding (local adaguc-server)* and *(adaguc-server in Docker)*: for the time being, and
+    only listed when the viewer runs on this machine: the DINI sounding file (`uwcw_ha43_dini_sounding`) from an
+    adaguc-server run from its source tree on `http://localhost:8080`, and from one in Docker on
+    `https://plieger-precision-5680`. As the first preset, with every 4th native cell chosen by the server
+    (`resolution-x=169&resolution-y=141`) and the 22 levels in 4 requests. That file is chunked per vertical
+    column, so start the server with `ADAGUC_NETCDF_CHUNK_CACHE_MB=128`: the levels then load in about 0.5 s
+    instead of 1.4 s.
 - **Server resolution.** *Server resolution* (e.g. `300x300`) asks the server to resample the data to that
   many points in x and y (EDR `resolution-x` / `resolution-y`), for servers that support it; empty uses the
   server's own grid. Unlike the horizontal step, which averages after downloading, this makes the requests
@@ -196,14 +208,15 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
   shows real lon/lat. The bbox fields stay lon/lat; as EDR requires, the request bbox is in the coordinates
   of `crs`, so it is converted to the rotated box that covers it, and the server returns the native cells
   inside that.
-- **Requests.** Levels are fetched 5 per request (`z=10/14`, `z=15/19`, …), 6 requests in
+- **Requests.** Levels are fetched at most 5 per request (`z=10/14`, `z=15/19`, …), 6 requests in
   parallel. *Levels / request* = 1 gives one request per level; a large value fetches the
-  whole cube in one request.
+  whole cube in one request. The levels are spread evenly over the requests (22 levels with at most 8 per
+  request: 8, 7 and 7, not 8, 8 and 6): the requests run in parallel and a server reads level after level, so a
+  load takes as long as its largest request. It is fastest with as many requests as the server handles at once: an
+  adaguc-server runs 4 by default (`ADAGUC_NUMPARALLELPROCESSES`), and with more requests than that the rest
+  wait. A collection and its list of instances are also asked at the same time.
   *Vertical step* n loads only every n-th level from *Level from* (e.g. 1, 4, 7, … for 3), requested as a
   list (`z=1,4,7,10,13`); that means fewer requests and faster loading, at a coarser vertical resolution.
-- **×10 server bug.** In a multi-level response the KNMI EDR server currently returns every
-  level after the first one multiplied by 10 (whole numbers only). The *×10 fix* option
-  (`auto`) detects this per response and divides those levels by 10.
 - **Vertical coordinate.** *Model level index* spaces levels evenly, which stretches the
   boundary layer where the 10 °C surface lives. *Pressure altitude* also loads
   `air_pressure_ml` and places every grid point at its ISA altitude.
@@ -227,7 +240,7 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
 
 ## Files
 
-- `src/edr.js` – EDR URL parsing/building, CoverageJSON → regular grid, scale fix
+- `src/edr.js` – EDR URL parsing/building, CoverageJSON → regular grid
 - `src/isosurface.js` – marching cubes on a grid with per-point heights (`src/mctables.js`: its lookup tables)
 - `src/isoworker.js` – computes isosurfaces of large grids off the main thread
 - `src/streamlines.js` – particles with trails moving with the derived wind

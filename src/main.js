@@ -72,7 +72,7 @@ const pressureParamOf = (collection) =>
 // sky / earth: sky with horizon and stars, earth surface around the data;
 // threshold sets the first isosurface value (also the volume's fill threshold); density: volume density (0.05–20);
 // resolution: [x, y] points the server resamples to (EDR resolution-x/-y), for servers with a size limit;
-// levelsPerRequest: levels per cube request.
+// levelsPerRequest: the most levels per cube request (they are spread evenly over the requests).
 const PRESETS = [
   {
     name: 'Jet stream – DINI (uwcw-ha-det-dini-5p5km, geoservices)',
@@ -174,6 +174,35 @@ const PRESETS = [
     tour: false,
     baseLayer: 'knmi_animated_gif_background_europe_elevation_1km_combined',
   },
+  // For the time being: local adaguc-servers with resolution-x/-y on the native grid, one run from the source tree
+  // and one in Docker. Only offered when the viewer itself runs on this machine.
+  ...(['localhost', '127.0.0.1', 'plieger-precision-5680'].includes(location.hostname) ? [
+    ['local adaguc-server', 'the adaguc-server on localhost:8080', 'http://localhost:8080/edr'],
+    ['adaguc-server in Docker', 'the adaguc-server in Docker on plieger-precision-5680', 'https://plieger-precision-5680/edr'],
+  ].map(([name, server, endpoint]) => ({
+    name: `Jet stream – DINI sounding (${name})`,
+    description: `KNMI UWCW HARMONIE DINI 5.5 km from ${server}, on its native rotated pole grid: wind speed on the full domain, every 4th model level from level 4, every 4th cell chosen by the server, volume filled above 50 kt, vertical scale ×10`,
+    collectionUrl: `${endpoint}/collections/uwcw_ha43_dini_sounding`,
+    crs: 'native',
+    bbox: 'full',
+    stride: '4', // asked from the server as resolution-x/-y: 169×141 of the 676×564 cells
+    levelStep: 4,
+    levelsPerRequest: 6, // 22 levels in 4 requests (6, 6, 5, 5): a default adaguc-server runs 4 requests at a time
+    parameter: 'wind-speed-ml',
+    levels: [4, 90],
+    renderMode: 'volume',
+    volStyle: '0',
+    threshold: 50,
+    density: 2.2,
+    vscale: 10,
+    sky: true,
+    earth: true,
+    globe: false,
+    sun: false,
+    starNames: false,
+    tour: false,
+    baseLayer: 'knmi_animated_gif_background_europe_elevation_1km_combined',
+  })) : []),
 ];
 const KM_SCALE = 5; // world units per km of altitude in pressure-altitude mode
 const MAX_ISO_LINES = 4;
@@ -865,6 +894,19 @@ function updateSkyObjects() {
   }
 }
 
+// three.js deletes a shader program when the last material using it is disposed. Rebuilding scene content (another
+// area or grid, or the base map arriving) disposes materials and makes the same kinds again, so the same programs
+// were compiled and linked again, which holds up the first frame of the new scene. Every program is therefore kept,
+// by counting it as used once more than it is. There are only some tens of different ones.
+const keptPrograms = new WeakSet();
+function keepShaderPrograms() {
+  for (const program of renderer.info.programs) {
+    if (keptPrograms.has(program)) continue;
+    keptPrograms.add(program);
+    program.usedTimes++;
+  }
+}
+
 // Drawing only when something changes, so an idle view costs (almost) nothing. Things that change the scene
 // call requestRender; camera motion, flying, banking and streamlines keep drawing while they are active.
 function requestRender(frames = 2) {
@@ -925,6 +967,7 @@ renderer.setAnimationLoop((now) => {
     pick();
   }
   renderer.render(scene, camera);
+  keepShaderPrograms();
   updatePlayhead();
   countFrame(frameStart, performance.now(), wasDrawing);
 });
@@ -998,6 +1041,8 @@ async function loadCollection(collectionUrl, prefer = {}) {
   stopAnimation(); // its list of times belongs to the old collection
   setStatus('Loading collection metadata…');
   const url = collectionUrl.trim().replace(/\/+$/, '');
+  // The instances are asked at the same time as the collection, not after it: the cube requests start sooner
+  const instances = fetchJSON(`${url}/instances`, { retries: 0 }).then((json) => json.instances || [], () => []); // [] = collection without instances
   state.collection = await fetchJSON(url);
   state.collectionUrl = url;
   const sel = $('parameter');
@@ -1051,10 +1096,7 @@ async function loadCollection(collectionUrl, prefer = {}) {
 
   const isel = $('instance');
   isel.innerHTML = '';
-  state.instances = [];
-  try {
-    state.instances = (await fetchJSON(`${url}/instances`, { retries: 0 })).instances || [];
-  } catch { /* collection without instances */ }
+  state.instances = await instances;
   isel.append(option('', '(collection, no instance)'));
   for (const inst of state.instances) isel.append(option(inst.id, inst.id));
   isel.value = state.instances.some((i) => i.id === prefer.instance) ? prefer.instance : state.instances[0]?.id ?? '';
@@ -1165,14 +1207,13 @@ function buildRequest(datetime = $('datetime').value) {
     allLevels: vertical.values.length ? vertical.values : inRange,
     levelsPerRequest: Number($('levelsPerRequest').value) || 5,
     stride,
-    fixScale: $('fixScale').value,
     concurrency: Number($('concurrency').value) || 6,
     angleParams: wind ? [wind.dir] : [], // averaged as unit vectors with a horizontal step
     resolution: serverResolution() ?? nativeResolution(proj, bbox, stride),
   };
   const vkind = vertical.kind, vmodeUsed = vkind === 'level' ? vmode : 'level';
   const meta = { param, selection, wind, vmode: vmodeUsed, vkind, pressureParam, crs, proj, unit: paramUnit(param), datetime, instance: opts.instance };
-  return { opts, meta, key: JSON.stringify([opts.collectionUrl, opts.instance, datetime, opts.bbox, opts.crs, levels, params, opts.stride, opts.resolution, opts.fixScale, vmodeUsed]) };
+  return { opts, meta, key: JSON.stringify([opts.collectionUrl, opts.instance, datetime, opts.bbox, opts.crs, levels, params, opts.stride, opts.resolution, vmodeUsed]) };
 }
 
 // "300x300" (or "300 × 300", "300,300") → [300, 300]; empty → null (the server's own grid)
@@ -1619,7 +1660,7 @@ async function loadData() {
 
   $('load').disabled = true;
   $('cancel').disabled = false;
-  setStatus(`Requesting levels ${opts.levelFrom}–${opts.levelTo}, ${opts.levelsPerRequest} per request…`);
+  setStatus(`Requesting levels ${opts.levelFrom}–${opts.levelTo}, at most ${opts.levelsPerRequest} per request…`);
   const loader = startLoader();
   const t0 = performance.now();
   try {
@@ -1635,8 +1676,7 @@ async function loadData() {
     const s = ((performance.now() - t0) / 1000).toFixed(grid.fromStore ? 2 : 1);
     const step = grid.stride > 1 ? ` (${grid.sourceSize.join('×')} averaged ${grid.stride}×${grid.stride})`
       : grid.serverReduced ? ' (fewer cells, chosen by the server)' : '';
-    setStatus(`Loaded ${grid.nx}×${grid.ny}×${grid.nz} points${grid.proj ? ' on the native grid' : ''}${step}${grid.fromStore ? ' from the local cache' : ` with ${grid.requests} request${grid.requests > 1 ? 's' : ''}`} in ${s} s` +
-      (grid.scaleFixed ? ` (×10 server fix applied to ${grid.scaleFixed} response${grid.scaleFixed > 1 ? 's' : ''})` : ''));
+    setStatus(`Loaded ${grid.nx}×${grid.ny}×${grid.nz} points${grid.proj ? ' on the native grid' : ''}${step}${grid.fromStore ? ' from the local cache' : ` with ${grid.requests} request${grid.requests > 1 ? 's' : ''}`} in ${s} s`);
     return true;
   } catch (e) {
     if (e.name === 'AbortError') setStatus('Cancelled');

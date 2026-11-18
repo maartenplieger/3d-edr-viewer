@@ -91,18 +91,11 @@
         </select>
       </label>
       <div class="row">
-        <label class="stack grow" title="1 = one request per level; ≥ number of levels = everything in one request">Levels/req.
+        <label class="stack grow" title="The most levels in one request; the levels are spread evenly over the requests. 1 = one request per level; ≥ number of levels = everything in one request">Levels/req.
           <input id="levelsPerRequest" type="number" min="1" max="200" value="5">
         </label>
         <label class="stack grow">Parallel
           <input id="concurrency" type="number" min="1" max="16" value="6">
-        </label>
-        <label class="stack grow" title="The server currently returns levels 2..n of a multi-level response multiplied by 10">×10 fix
-          <select id="fixScale">
-            <option value="auto">auto</option>
-            <option value="on">on</option>
-            <option value="off">off</option>
-          </select>
         </label>
       </div>
       <div class="row local-cache">
