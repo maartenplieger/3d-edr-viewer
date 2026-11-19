@@ -187,7 +187,10 @@ const PRESETS = [
     bbox: 'full',
     stride: '4', // asked from the server as resolution-x/-y: 169×141 of the 676×564 cells
     levelStep: 4,
-    levelsPerRequest: 6, // 22 levels in 4 requests (6, 6, 5, 5): a default adaguc-server runs 4 requests at a time
+    // All levels in one request. With ADAGUC_NETCDF_CHUNK_CACHE_MB set, the server decompresses the variable once for
+    // the whole request, so one request is as fast as four (650 against 710 ms) for a quarter of its work. Without
+    // that setting every level costs 0.25 s and four requests would be faster.
+    levelsPerRequest: 90,
     parameter: 'wind-speed-ml',
     levels: [4, 90],
     renderMode: 'volume',
@@ -976,10 +979,29 @@ renderer.setAnimationLoop((now) => {
 
 const fmt = (v, d = 1) => (Number.isFinite(v) ? v.toFixed(d) : '–');
 
-function setStatus(msg, isError = false) {
+// The status line in the panel. An error also shows in the view, where it is seen without scrolling the panel to
+// the status line, with Try again when the action can be repeated (retry). It stays until it is closed or the next
+// action starts (hideError).
+let retryAction = null;
+function setStatus(msg, isError = false, { retry = null } = {}) {
   $('status').textContent = msg;
   $('status').classList.toggle('error', isError);
+  if (!isError) return;
+  $('viewErrorText').textContent = msg;
+  retryAction = retry;
+  $('viewErrorRetry').hidden = !retry;
+  $('viewError').hidden = false;
 }
+function hideError() {
+  $('viewError').hidden = true;
+  retryAction = null;
+}
+$('viewErrorClose').addEventListener('click', hideError);
+$('viewErrorRetry').addEventListener('click', () => {
+  const again = retryAction;
+  hideError();
+  again?.();
+});
 
 function option(value, text) {
   const o = document.createElement('option');
@@ -1634,7 +1656,9 @@ function showGrid(grid) {
 
 // Shows the time of the panel settings: from memory, the local cache or the server (Data → Local cache → Clear
 // empties the local cache, so the times are loaded from the server again)
-async function loadData() {
+// retry: what Try again does when the load fails (default: this load again)
+async function loadData({ retry = () => loadData() } = {}) {
+  hideError();
   stopAnimation();
   scrub.target = null; // a time chosen in the panel replaces one touched on the time line
   scrub.waiting = false;
@@ -1682,7 +1706,7 @@ async function loadData() {
     if (e.name === 'AbortError') setStatus('Cancelled');
     else {
       console.error(e);
-      setStatus(e.message, true);
+      setStatus(e.message, true, { retry });
     }
   } finally {
     loader.stop();
@@ -1804,6 +1828,7 @@ async function startAnimation() {
     setStatus('Only one time: nothing to animate', true);
     return;
   }
+  hideError();
   state.abort?.abort(); // a load from the panel is replaced by the animation
   // Times touched on the time line wait: the animation's own loading goes first (loads running finish)
   scrubQueue.length = 0;
@@ -1906,13 +1931,16 @@ const fmtCount = (n) => (n >= 1e6 ? `${(n / 1e6).toPrecision(3)} M` : n >= 1e4 ?
 const fmtBytes = (b) => (b >= 1048576 ? `${(b / 1048576).toFixed(1)} MB` : `${Math.round(b / 1024)} KB`);
 
 // Overlay in the 3D view plus the panel progress bar; update() takes loadCube progress events.
-function startLoader() {
+function startLoader(first = { phase: 'waiting' }) {
   const t0 = performance.now();
-  let p = { phase: 'waiting' };
+  let p = first;
   const render = () => {
     const sec = `${((performance.now() - t0) / 1000).toFixed(1)} s`;
     let title, detail = sec, frac = null;
     switch (p.phase) {
+      case 'metadata':
+        title = 'Opening collection…';
+        break;
       case 'waiting':
         title = 'Waiting for server…';
         detail = `${sec} · an uncached multi-level cube can take 30–40 s`;
@@ -1935,6 +1963,7 @@ function startLoader() {
     }
     $('loadTitle').textContent = title;
     $('loadDetail').textContent = detail;
+    $('cancel2').hidden = p.phase === 'metadata'; // reading the metadata cannot be cancelled
     $('loadBar').parentElement.classList.toggle('indeterminate', frac === null);
     $('loadBar').style.width = frac === null ? '' : `${(frac * 100).toFixed(1)}%`;
     if (frac === null) $('progress').removeAttribute('value');
@@ -1954,6 +1983,7 @@ function startLoader() {
 }
 
 async function applyUrl() {
+  hideError();
   try {
     const p = parseCubeUrl($('url').value);
     $('collectionUrl').value = p.collectionUrl;
@@ -1968,7 +1998,7 @@ async function applyUrl() {
     await loadData();
   } catch (e) {
     console.error(e);
-    setStatus(e.message, true);
+    setStatus(e.message, true, { retry: applyUrl });
   }
 }
 
@@ -3596,17 +3626,22 @@ $('fullDomain').addEventListener('click', () => {
 });
 
 async function applyPreset(p) {
+  hideError();
+  const retry = () => applyPreset(p);
   if (p.collectionUrl && p.collectionUrl !== state.collectionUrl) {
     state.abort?.abort();
     $('collectionUrl').value = p.collectionUrl;
+    const loader = startLoader({ phase: 'metadata' });
     try {
       await loadCollection(p.collectionUrl, { parameter: p.parameter, crs: p.crs });
     } catch (e) {
       console.error(e);
       // Nothing of the new collection was loaded: show the URL of the one still shown, not the one that failed
       $('collectionUrl').value = state.collectionUrl || '';
-      setStatus(`Could not open ${p.collectionUrl} (${e.message}); still showing ${state.collectionUrl || 'nothing'}`, true);
+      setStatus(`Could not open ${p.collectionUrl}. ${e.message}. ${state.collectionUrl ? `Still showing ${state.collectionUrl}` : 'Nothing is shown'}`, true, { retry });
       return;
+    } finally {
+      loader.stop();
     }
   }
   if (!state.collection) {
@@ -3668,7 +3703,7 @@ async function applyPreset(p) {
   updateVolumeSettings();
   updateIsoLines();
   applyVScale();
-  if (!(await loadData())) return; // not loaded: the view stays as it was
+  if (!(await loadData({ retry }))) return; // not loaded: the view stays as it was
   fitCamera(p.view); // a preset starts with its own view (or the default one)
   if (p.tour) {
     $('vcTour').checked = true;
@@ -3730,6 +3765,7 @@ async function showCollectionNeighbours(collectionUrl) {
 }
 
 async function openCollection({ loadAfter = false } = {}) {
+  hideError();
   const text = $('collectionUrl').value.trim().replace(/\/+$/, '');
   if (!text) {
     setStatus('Enter an EDR endpoint or collection URL', true);
@@ -3747,7 +3783,7 @@ async function openCollection({ loadAfter = false } = {}) {
     items = await listCollections(endpoint);
   } catch (e) {
     console.error(e);
-    setStatus(`Could not list the collections of ${endpoint} (${e.message})`, true);
+    setStatus(`Could not list the collections of ${endpoint}. ${e.message}`, true, { retry: () => openCollection({ loadAfter }) });
     return;
   }
   if (!items.length) {
@@ -3761,6 +3797,8 @@ async function openCollection({ loadAfter = false } = {}) {
 }
 
 async function openCollectionUrl(url, { loadAfter = false } = {}) {
+  hideError();
+  const retry = () => openCollectionUrl(url, { loadAfter });
   try {
     if (url !== state.collectionUrl) {
       // Enter followed by leaving the field must not read the collection twice
@@ -3769,17 +3807,19 @@ async function openCollectionUrl(url, { loadAfter = false } = {}) {
         state.openingCollection = { url, promise: loadCollection(url, prefer) };
       }
       const opening = state.openingCollection;
+      const loader = startLoader({ phase: 'metadata' });
       try {
         await opening.promise;
       } finally {
+        loader.stop();
         if (state.openingCollection === opening) state.openingCollection = null;
       }
       setStatus('Collection loaded');
     }
-    if (loadAfter) await loadData();
+    if (loadAfter) await loadData({ retry });
   } catch (e) {
     console.error(e);
-    setStatus(e.message, true);
+    setStatus(`Could not open ${url}. ${e.message}. ${state.collectionUrl ? `Still showing ${state.collectionUrl}` : 'Nothing is shown'}`, true, { retry });
   }
 }
 $('collectionList').addEventListener('change', () => openCollectionUrl($('collectionList').value, { loadAfter: true }));

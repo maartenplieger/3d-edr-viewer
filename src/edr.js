@@ -21,17 +21,37 @@ async function readJSON(r, onBytes) {
   return JSON.parse(new TextDecoder().decode(buf));
 }
 
+// What went wrong with a request, in words for the user. fetch() itself only says "Failed to fetch" for a server that
+// is down, a host that does not exist, a refused certificate and a missing CORS header alike: the browser does not
+// tell a page which of these it was.
+function requestError(url, e) {
+  let host = url;
+  try { host = new URL(url).host; } catch { /* not a URL: named as it is */ }
+  let message;
+  if (e instanceof TypeError) {
+    message = `No answer from ${host}: the server is down or cannot be reached, or it does not accept requests from this page (CORS, or an https certificate the browser does not trust)`;
+  } else if (e instanceof SyntaxError) {
+    message = `${host} did not answer with JSON: is this an EDR address? (${url})`;
+  } else {
+    return e;
+  }
+  const err = new Error(message, { cause: e });
+  err.noAnswer = e instanceof TypeError;
+  return err;
+}
+
 export async function fetchJSON(url, { signal, retries = 2, onBytes } = {}) {
   let lastErr;
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
       const r = await fetch(url, { signal });
       if (!r.ok) {
-        let msg = `HTTP ${r.status} ${r.statusText}`;
+        // The description the server gives, otherwise the address that was asked (HTTP/2 has no status text)
+        let msg = `HTTP ${r.status}${r.statusText ? ` ${r.statusText}` : ''}`, description;
         try {
-          const j = await r.json();
-          if (j.description) msg += `: ${j.description}`;
+          description = (await r.json()).description;
         } catch { /* body is not JSON */ }
+        msg += description ? `: ${description}` : ` for ${url}`;
         const err = new Error(msg);
         err.status = r.status;
         throw err;
@@ -39,11 +59,12 @@ export async function fetchJSON(url, { signal, retries = 2, onBytes } = {}) {
       return await readJSON(r, onBytes);
     } catch (e) {
       if (e.name === 'AbortError' || (e.status >= 400 && e.status < 500)) throw e;
+      if (e instanceof SyntaxError) throw requestError(url, e); // the same answer would come again
       lastErr = e;
       if (attempt < retries) await new Promise((res) => setTimeout(res, 500 * (attempt + 1)));
     }
   }
-  throw lastErr;
+  throw requestError(url, lastErr);
 }
 
 export const toIso = (t) => new Date(t).toISOString().replace('.000Z', 'Z');

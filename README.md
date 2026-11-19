@@ -97,6 +97,23 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
   density are shader settings and follow the slider directly; streamline starting points follow once the slider
   settles. The view is only drawn when something changes, so an idle view costs almost nothing. If dragging the
   camera is still heavy, lower the volume *Quality* (ray-marching steps) or use a horizontal or vertical step.
+- **Empty parts of the volume.** Most of a volume filled above a threshold is empty, and sampling every texel
+  along every ray through it took most of the drawing time, also when nothing was drawn at all (a threshold above
+  the highest value). With each volume texture goes the lowest and highest value around every block of 8 × 8
+  texels and 2 to 8 levels, around every column of 32 × 32 texels over all levels, and of the whole volume
+  (`src/volume.js`). Where the threshold, band or fill-below draws nothing within that range the ray jumps: up to
+  7 texels by the blocks, 31 by the columns, and on the globe up to 64 where it is beside the data; nothing of
+  the whole volume to draw means it is not sampled at all. In the flat view a jump is a whole number of steps, so
+  the picture is the same as without; on the globe the steps fall elsewhere, which only shifts the fine noise.
+  The globe conversion of every sample takes two trigonometric functions instead of eight. A volume that is
+  filled nearly everywhere (fill below a high value) gains nothing; lower *Quality* or use a step for that.
+- **Errors.** When a server cannot be reached or refuses a request, the message shows in the middle of the view as
+  well as in the status line of the panel, with *Try again* to repeat what failed (a preset, opening a collection
+  or loading a time) and *Close*; it also goes away when the next action starts. What is shown stays as it was. A
+  browser tells a page only that a request failed, not why, so "no answer" covers a server that is down, a host
+  that cannot be reached, a missing CORS header and an https certificate the browser does not trust (open the
+  server's address in a tab once to accept a self-signed one). A request that got no answer is tried three times
+  within 1.5 s first. While a collection is being opened the view shows *Opening collection…*.
 - **Shader programs.** three.js deletes a shader program when the last material using it is disposed. Building
   the scene for another area or grid, or the base map arriving, disposes materials and makes the same kinds again,
   so the same programs were compiled and linked again before the first frame of the new scene. The viewer keeps
@@ -189,9 +206,11 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
     only listed when the viewer runs on this machine: the DINI sounding file (`uwcw_ha43_dini_sounding`) from an
     adaguc-server run from its source tree on `http://localhost:8080`, and from one in Docker on
     `https://plieger-precision-5680`. As the first preset, with every 4th native cell chosen by the server
-    (`resolution-x=169&resolution-y=141`) and the 22 levels in 4 requests. That file is chunked per vertical
-    column, so start the server with `ADAGUC_NETCDF_CHUNK_CACHE_MB=128`: the levels then load in about 0.5 s
-    instead of 1.4 s.
+    (`resolution-x=169&resolution-y=141`) and all 22 levels in one request. That file is chunked per vertical
+    column, so start the server with `ADAGUC_NETCDF_CHUNK_CACHE_MB=128`: the server then decompresses the variable
+    once per request, and one request is as fast as four (about 0.65 s) for a quarter of the server's work.
+    Without that setting every level costs 0.25 s, and one request takes about 5 s where four take 1.4 s: set
+    *Levels/req.* to 6 then.
 - **Server resolution.** *Server resolution* (e.g. `300x300`) asks the server to resample the data to that
   many points in x and y (EDR `resolution-x` / `resolution-y`), for servers that support it; empty uses the
   server's own grid. Unlike the horizontal step, which averages after downloading, this makes the requests
