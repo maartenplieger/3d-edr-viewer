@@ -26,7 +26,7 @@ run time.
 
 On startup it applies the first preset, *Jet stream – DINI (uwcw-ha-det-dini-5p5km, geoservices)*: KNMI
 UWCW HARMONIE model-level wind speed for the latest run over the full model domain on its native rotated pole
-grid (every 4th level from level 4, 4×4 averaged), as a volume filled above 50 kt with vertical scale ×5. To
+grid (every 4th level from level 4, 4×4 averaged), as a volume filled above 50 kt with vertical scale ×3. To
 use other data, enter an EDR
 endpoint (e.g. `https://geoservices.knmi.nl/edr`) or a collection URL (`…/edr/collections/{id}`) at the top of
 the **Data** panel and press Enter or *Open*. An endpoint lists all its collections with at least two levels
@@ -37,9 +37,9 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
 
 - **View bar.** The controls at the top of the view (parameter, time, threshold, density, how it is shown,
   vertical scale, streamlines, fly around) are compact, with their labels beside them; ▴ at its right end
-  collapses it to a small *▾ View* button (remembered in this browser). The animation controls are on the time
+  folds it away, leaving a small ▾ button in the same place, the top right corner of the view (remembered in this browser). The animation controls are on the time
   line at the bottom.
-- **Panel.** « at the top of the panel hides it, so the 3D view gets the whole window; ☰ in the view bar
+- **Panel.** « at the top of the panel (it stays there while the panel scrolls) hides it, so the 3D view gets the whole window; » in the top left corner of the view, beside the view bar,
   brings it back. The choice is remembered in the browser.
 - **Grid cells.** *Appearance → Grid cells* draws the cells in use: their edges on the ground, and on the
   west and north walls a line per column and per loaded level (following the actual heights in pressure
@@ -111,11 +111,24 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
   fraction from temperature + dew point*. It loads both and shows the cloud fraction in %: the relative humidity
   from the dew point (vapour pressure over water) and the temperature (saturation over water above 0 °C, over ice
   below −23 °C, mixed in between, as in the ECMWF IFS, so ice clouds show too), turned into a cloud fraction with
-  the Sundqvist scheme (no cloud up to a critical relative humidity, overcast at saturation). *Clouds from RH*
+  the Sundqvist scheme (no cloud up to a critical relative humidity, overcast at saturation). *Cloud RH*
   in the view bar sets that critical relative humidity (50–99%, default 80%; lower gives more and thicker
   clouds). The relative humidity is computed in the cube worker after loading and averaging; the cloud fraction
   from it is cheap, so the slider takes effect at once, without loading again (other times follow when shown).
   Hovering shows the temperature, dew point and relative humidity too.
+- **Smooth (30 fps).** A volume costs per pixel: every pixel is a ray through the data with tens of samples, so
+  a large view of the clouds can drop to a few frames a second, while the rest of the scene costs next to
+  nothing. With *Appearance → Smooth (30 fps)* the volumes are drawn with fewer pixels and scaled up over the
+  rest of the view: the map, the lines, the labels and the sky stay sharp, and a volume is soft, so it loses
+  little. As many pixels as keep the view at 30 frames a second or more: the scale goes down quickly when frames
+  take long and up again slowly, and when the view stands still it is drawn once more with all pixels. The frame
+  rate counter shows the scale (*volume 45%*). A view that already reaches 30 frames a second is left as it is.
+  Measured on Intel Iris Xe graphics with a view of 2220×1297 pixels: *Clouds by plane* 5 frames a second
+  without it and 31–37 with it (the clouds at 40–45%), walking under the clouds 9 without and 29 with it (55%).
+  The choice is remembered in the browser; presets switch it on with `smooth: true` (*Clouds by plane* does) and
+  never off. How: the volumes are drawn into a smaller picture of their own, after the rest of the scene was
+  drawn into it for its depth only, so what stands in front of a volume still hides it; that picture goes over
+  the view. Along the edge of something in front of a volume the volume can be a pixel or two off.
 - **Faster while moving.** Drawing the volume costs per pixel, most of all from the ground, where every pixel of
   the sky looks along all of the data. With *Appearance → Faster while moving* (off by default) the view is drawn
   with fewer pixels while the camera moves (walking, flying, orbiting, flying around): as many as keep it at 30
@@ -215,8 +228,8 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
   on the graphics card when only the volume is shown, interpolated otherwise, following *In between* (off: the
   nearest time). Times not in memory yet are loaded when touched, most recently touched first and at
   most *ahead* at once; meanwhile the nearest time in memory is shown and the playhead already follows the
-  pointer, and the moment appears when its times arrive. The HUD in the top right describes the loaded time and only changes when that changes, so it
-  stays calm while animating.
+  pointer, and the moment appears when its times arrive. The texts in the bottom right (what is shown: the parameter, the time and run, the levels and the grid, the range, the sun and the moon; under them where you are while walking or flying, and the frame rate) describe the loaded time and only change when that changes, so they
+  stay calm while animating.
 - **Above the ground.** Orbiting (and flying around) the camera stays above the ground: at least a person's 1.7 m
   (stretched like the walker), flat and on the globe, so it does not go through the map or into the Earth.
 - **Down and up.** With the mouse (*Orbit* and *Look around*), holding <kbd>Shift</kbd> takes you down to the
@@ -225,7 +238,7 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
   the orbit point stays where it is, so the view levels out on the way down and looks down again from higher up;
   looking around, the view stays as it is. While flying with the keys they are still the boost and the stop.
 - **Move.** *Move* in the view bar chooses how you move through the scene, one way at a time: *Orbit (mouse)*, *Look around (mouse)*,
-  *Fly (keys)*, *Walk*, *Fly around*, *Fly around slow* (a turn in eight minutes instead of two) or *Fly around (as plane)*. It follows what you do (a flight key flies, the mouse orbits again), and
+  *Fly (keys)*, *Walk*, *View from space (stationary)*, *Fly around (from space)*, *Fly around (from space, slow)* (a turn in eight minutes instead of two), *Fly around (as plane)* or *Fly around (as plane, slow)*. It follows what you do (a flight key flies, the mouse orbits again), and
   changing it leaves you where you are.
 - **Looking around.** *Move → Look around (mouse)* is the other way to use the mouse: you stay where you are,
   dragging turns the view (it follows the mouse, as while walking) and the wheel moves you forward and back along
@@ -236,19 +249,24 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
   Orbiting turns the camera around a point far ahead, which swings you away from where you stood: awkward after
   walking or flying to a place. The choice between the two stays: after flying with the keys or after walking the
   mouse does what was chosen last.
-- **Fly around.** *Move → Fly around* circles the camera slowly around the data (one turn in two
+- **Fly around (from space).** *Move → Fly around (from space)* circles the camera slowly around the data (one turn in two
   minutes, rising and sinking a little), from a distance where all of it is in view. While the animation plays
   it moves with it, at the pace of the chosen frame time, and waits while a time is still loading and when the
   loop wraps; without an animation it circles on its own. Dragging and zooming still work while it circles;
-  flying with the keys stops it.
+  flying with the keys stops it. While flying around by itself (from space or as a plane) the labels along the
+  box are a third of their size. *View from space (stationary)* takes the camera to the same place to look from
+  (all of the data in view, from the side you were looking from, in 3 s) and leaves it there: the animation
+  plays under a camera that stands still. Dragging and zooming work there too. Presets start it with
+  `tour: 'still'`.
 - **Fly around as a plane.** *Move → Fly around (as plane)* flies the camera through the data by itself, like a
   fast plane on autopilot: a figure of eight over the data area in two and a half minutes (over the DINI domain
   some 70 km/s over the map), climbing and descending between 30% and 50% of the data's height, the nose along
   its course and banking into its turns, up to 40°. It starts from where the camera is and eases onto its
   course in 4 s; on the globe the same course lies over the curved data, the nose down to the horizon. Like
   *Fly around* it moves with the animation while that plays. A flight key takes over from the autopilot, at the
-  speed and attitude it had; the mouse goes back to orbiting (or looking around). Presets start it with
-  `tour: 'plane'`.
+  speed and attitude it had; the mouse goes back to orbiting (or looking around). *Fly around (as plane, slow)*
+  flies the same course in four times as long (ten minutes), banking less. Presets start them with
+  `tour: 'plane'` or `tour: 'plane-slow'`.
 - **Sky on the globe.** From a height the horizon of the globe lies below the horizontal (heights are
   stretched, so by several degrees): the sky reaches down to it, instead of ending at the horizontal.
 - **Frame rate.** *Appearance → Frame rate* (on by default) shows in the bottom right of the view the frames
@@ -282,7 +300,7 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
   both on.
 - **Walking.** *Move → Walk* puts you on the ground like a person instead of flying: it glides down to
   De Bilt (the Netherlands) in 2.5 s, south of the KNMI and facing it, eyes 5 m above the ground (stretched by
-  the vertical scale like every height; *Height* beside *Walk* sets it, from a person's 1.7 m up to 1 km, rising
+  the vertical scale like every height; *Appearance → Eye height while walking* sets it, from a person's 1.7 m up to 1 km, rising
   or sinking smoothly to it). *Visibility* (also when not walking) sets how far you see over the map (1–300 km, or off): everything fades
   into the haze as in real air, instead of the depth haze of *Appearance*, which is relative to the size of the
   data and hardly shows on the ground: of anything, exp(−3 × distance / visibility) is left (5% at the
@@ -304,7 +322,7 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
   game while its left button is held: the mouse is captured (the cursor goes, and there is no edge of the
   screen to stop at) and moving it turns you and looks up and down; meanwhile the arrow keys walk and strafe
   like <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd>. Letting go gives the mouse back. With the right button
-  held you drag the scene instead: the view follows the mouse, as in a panorama (and as in *Look around*). *Pace* sets the speed as it feels, from walking at 5 km/h up to 500 km/s (default
+  held you drag the scene instead: the view follows the mouse, as in a panorama (and as in *Look around*). *Appearance → Walking pace* sets the speed as it feels, from walking at 5 km/h up to 500 km/s (default
   a car's 100 km/h). As the walker is stretched like every height (5× per km, times the vertical scale), the pace is too:
   otherwise the ground would go by as slowly as seen from a tower. So you cover that much more of the map: at
   vertical ×2 ten times as much (5 km/h walks 50 km/h over the map, the default car 1000 km/h). The bottom right shows
@@ -316,13 +334,17 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
   The bottom right shows the position, pace, heading and how far you look up or down. <kbd>Esc</kbd> or
   another choice of *Move* changes nothing but who has the camera: you stay where you are, over the same ground and in
   the same haze; the mouse orbits from there, and the keys fly on from there (until a preset or *Reset view*
-  gives a new view). *Pace*, *Height* and *Visibility* are always in the view bar; the visibility works in every
+  gives a new view). *Visibility* is always in the view bar (the walking pace and the eye height are in the panel, under *Appearance*: the speed and the height you have are in the HUD at the top of the view); the visibility works in every
   mode, also seen from above the haze. The map under the data and the earth around it follow you with a grid that is fine at your feet
   (across pieces of hundreds or thousands of km the graphics card cannot tell the depth and distance of the
-  ground near you), on the globe below 200 scene units of height; from higher up they are as in the overview. *Appearance → Minimap* (off by default; the clouds preset switches it on, `minimap: true`) shows a small map in the lower left of the view while walking
-  or flying: the data area as a rectangle, coastlines and borders, the KNMI (De Bilt), FMI (Helsinki), MET Norway (Oslo) and
+  ground near you), on the globe below 200 scene units of height; from higher up they are as in the overview. *Appearance → Minimap and HUD* (off by default; starting to walk or to fly with the keys switches it on, as do the clouds presets, `minimap: true`) shows a small map in the lower left of the view (just above the key help where there is room beside the time line, otherwise above the time line; the × in its corner hides it again), in every way of
+  moving: the data area as a rectangle, coastlines and borders, the KNMI (De Bilt), FMI (Helsinki), MET Norway (Oslo) and
   the three ECMWF sites (Reading, Bonn, Bologna), where you are and which way you look,
-  and a wedge for what you can see, as wide as the view and as long as the visibility when one is set. *Appearance → Ground grid* (on by default) draws faint lines on the ground there, every 100 m,
+  and a wedge for what you can see, as wide as the view and as long as the visibility when one is set. With it comes a compass, a strip at
+  the top of the view as in a game (under the view controls, or at the very top when those are folded away): the direction you look at in the middle (and in degrees under it) with 50° to either side,
+  north, east, south and west, the four between them, a number every 30° and a mark every 5°, against true north (also on a
+  rotated grid and on the globe; looking straight down it is the direction of the top of the view). To the left of the compass are the speed (what you cover over the map, in km/h or km/s; while walking the pace as it feels) and the height above the ground (km, or m below 1 km), in the lit segments of a digital clock, white as the compass' letters. To the right of the compass (under it where there is no room) a clock shows the date and time
+  shown, in UTC, as the lit segments of a digital clock; it follows the animation, also between two times. *Appearance → Ground grid* (on by default) draws faint lines on the ground there, every 100 m,
   1 km, 10 km and 100 km over the map, for a sense of distance; the finer ones fade out towards the horizon, and the higher your eyes
   are the fewer there are (each kind is gone once you are higher than its lines are apart).
   *Base map → Plain ground (no map)* gives the ground one colour instead of a map, of which a
@@ -331,8 +353,8 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
   under the mouse, and the near plane follows the camera's distance to the orbit point and the ground, so it is
   not cut away). Loading the same area with another
   horizontal or vertical step keeps you (walking, flying or orbiting) at the same place on the Earth.
-- **Presets.** The *Presets* section applies a complete view in one click. The two KNMI geoweb gateway presets
-  (`featured: true`) are listed on top, the others under the collapsed *More presets*. Both load 3 times ahead while
+- **Presets.** The *Presets* section applies a complete view in one click. The three KNMI geoweb gateway presets
+  (`featured: true`) are listed on top, the others under the collapsed *More presets*. They load 3 times ahead while
   animating (`prefetch: 3`, the *ahead* choice of the animation bar) and the other times in the background while
   not animating (`bgLoad: true`, *Load the other times in the background*); presets without these load 2 ahead
   and switch the background loading off. The first one in the
@@ -341,7 +363,7 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
   - *Jet stream – DINI (uwcw-ha-det-dini-5p5km, geoservices)*: KNMI UWCW HARMONIE DINI from
     `geoservices.knmi.nl`, on the model's native rotated pole grid (`crs=native`, no resampling to lon/lat),
     wind speed on the full model domain, every 4th model level from level 4 (8 levels per request), 4×4
-    averaged, as a volume filled above 50 kt with vertical scale ×5, with the sky and the earth surface on.
+    averaged, as a volume filled above 50 kt with vertical scale ×3, with the sky and the earth surface on.
   - *Jet stream core on the globe – DINI (geoservices)*: the same data on the globe, only the core of the jet
     stream (filled above 93.5 kt, density 0.83, vertical scale ×5), with the sun, moon, stars and star names,
     continuous in-between frames, seen from the south-east. Presets can set their own camera view
@@ -392,6 +414,10 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
     one request, 14–17 s in 2 and 20 s in 8. It stays the fastest under constant load: in a 20-minute test the
     gateway's autoscaling made loads 25% faster after 5–10 minutes, and then 4 requests took 16 s, 2 took
     17–19 s, 8 or 11 took 20 s and one took 23 s. For the jet stream one request or 4 are equally fast.
+  - *Clouds by plane – DINI sounding, KNMI geoweb gateway*: the same clouds from the gateway, seen from a plane
+    that flies through them by itself (`tour: 'plane-slow'`, see *Fly around as a plane*), in the light of the
+    shown time (`realLight: true`, see *Realistic light*), without the grid cells (`gridCells: false`). It
+    starts the animation (`play: true`) at 8 s per time (`frameTime: 8000`).
 - **Server resolution.** *Server resolution* (e.g. `300x300`) asks the server to resample the data to that
   many points in x and y (EDR `resolution-x` / `resolution-y`), for servers that support it; empty uses the
   server's own grid. Unlike the horizontal step, which averages after downloading, this makes the requests

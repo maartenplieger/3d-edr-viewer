@@ -9,8 +9,8 @@
 </head>
 <body>
   <aside id="panel">
+    <button id="hidePanel" class="icon panel-toggle" title="Hide the controls (more room for the 3D view)">«</button>
     <header>
-      <button id="hidePanel" class="icon panel-toggle" title="Hide the controls (more room for the 3D view)">«</button>
       <h1>EDR 3D Viewer</h1>
       <p class="sub">OGC API – EDR cube → WebGL isosurfaces</p>
     </header>
@@ -216,6 +216,30 @@
       </label>
       <label class="slider">Map brightness <input id="mapBrightness" type="range" min="0.2" max="1" step="0.05" value="0.75"><output></output></label>
       <label class="stack">Vertical scale <select id="vscale" title="How much heights are stretched"><option value="1">×1</option><option value="2" selected>×2</option><option value="3">×3</option><option value="4">×4</option><option value="5">×5</option><option value="6">×6</option><option value="7">×7</option><option value="8">×8</option><option value="9">×9</option><option value="10">×10</option><option value="15">×15</option><option value="20">×20</option></select></label>
+      <label id="vcWalkSpeedWrap" class="stack">Walking pace
+        <select id="vcWalkSpeed" title="Walking speed (used while Walk is on), as it feels (Shift: three times as fast). You are stretched like every height in the scene (5× per km, times the vertical scale), so you cover that much more of the map: at vertical ×2, 10× as much.">
+          <option value="540000">150 km/s</option>
+          <option value="5">walk 5 km/h</option>
+          <option value="15">run 15 km/h</option>
+          <option value="25">cycle 25 km/h</option>
+          <option value="100" selected>car 100 km/h</option>
+          <option value="300">train 300 km/h</option>
+          <option value="1000">jet 1000 km/h</option>
+          <option value="3600">1 km/s</option>
+          <option value="36000">10 km/s</option>
+          <option value="1800000">500 km/s</option>
+        </select>
+      </label>
+      <label id="vcWalkHeightWrap" class="stack">Eye height while walking
+        <select id="vcWalkHeight" title="Your eyes above the ground while Walk is on, as for a person (stretched like every height in the scene)">
+          <option value="1.7">1.7 m (a person)</option>
+          <option value="5" selected>5 m</option>
+          <option value="20">20 m</option>
+          <option value="50">50 m (the KNMI tower)</option>
+          <option value="200">200 m</option>
+          <option value="1000">1 km</option>
+        </select>
+      </label>
       <div class="checks">
         <label class="check"><input id="bordersOn" type="checkbox"> Vector borders</label>
         <label class="check"><input id="boxOn" type="checkbox" checked> Box</label>
@@ -223,7 +247,8 @@
         <label class="check"><input id="labelsOn" type="checkbox" checked> Labels</label>
         <label class="check" title="Wrap the scene around the Earth: the data at its real place and curvature on a globe"><input id="globeOn" type="checkbox"> Globe</label>
         <label class="check" title="With the sun: everything in the light there really is at the shown time, as from where you are. The sky gets its twilight colours (orange towards the low sun, deep blue overhead), the derived clouds the light of the sun and the sky at their height (still lit from below after sunset, red, and dark at night), the ground and the haze get dark with the evening, and the stars come out when it is dark enough. Other data keeps its colours. Switches the sun and the sky on."><input id="realLightOn" type="checkbox"> Realistic light</label>
-        <label class="check" title="A small map in the view while walking or flying: the data area, the coastlines and borders, the KNMI, FMI, MET Norway and the ECMWF sites, where you are and which way you look, and how far you can see (the visibility, when one is set)"><input id="minimapOn" type="checkbox"> Minimap</label>
+        <label class="check" title="Draws the volume (the clouds, a jet stream) with fewer pixels when frames take long, as many as keep the view at 30 frames a second or more, and scales it up: the map, the lines, the labels and the sky stay sharp. When the view stands still it is drawn once more with all pixels. The frame rate counter shows the scale."><input id="smoothOn" type="checkbox"> Smooth (30 fps)</label>
+        <label class="check" title="A small map in the view: the data area, the coastlines and borders, the KNMI, FMI, MET Norway and the ECMWF sites, where you are and which way you look, and how far you can see (the visibility, when one is set). With it a compass at the top of the view: north, east, south and west as you look around, against true north, and beside it the date and time shown (UTC) as a digital clock. Switched on when you start walking or flying with the keys."><input id="minimapOn" type="checkbox"> Minimap and HUD</label>
         <label class="check" title="The KNMI in De Bilt (the Netherlands) as a reference for size: the tower with its white radar dome and the buildings around it, low poly, with their name. Stretched like every height in the scene."><input id="knmiOn" type="checkbox" checked> KNMI De Bilt</label>
         <label class="check" title="Faint lines on the ground while walking, for a sense of distance: every 100 m, 1 km, 10 km and 100 km over the map"><input id="groundGridOn" type="checkbox" checked> Ground grid</label>
         <label class="check" title="Names of the brightest stars (with the sky)"><input id="starNamesOn" type="checkbox"> Star names</label>
@@ -250,8 +275,8 @@
 
   <main id="view">
     <canvas id="c"></canvas>
+    <button id="showPanel" class="icon show-panel" title="Show the panel with the controls" hidden>»</button>
     <div id="viewControls" class="view-controls" aria-label="View controls">
-      <button id="showPanel" class="icon show-panel" title="Show the controls" hidden>☰</button>
       <div class="vc-items">
         <label class="vc-param"><span>Parameter</span>
           <select id="vcParam" title="Parameter shown; changing it loads the new parameter"></select>
@@ -287,7 +312,7 @@
         <label class="vc-vscale"><span>Vertical</span>
           <select id="vcVscale" title="Vertical scale: how much heights are stretched"><option value="1">×1</option><option value="2" selected>×2</option><option value="3">×3</option><option value="4">×4</option><option value="5">×5</option><option value="6">×6</option><option value="7">×7</option><option value="8">×8</option><option value="9">×9</option><option value="10">×10</option><option value="15">×15</option><option value="20">×20</option></select>
         </label>
-        <label id="vcCloudWrap" class="vc-cloud" title="Critical relative humidity of the derived clouds: no cloud up to this relative humidity, overcast at saturation (Sundqvist). Lower: more and thicker clouds." hidden><span>Clouds from RH</span>
+        <label id="vcCloudWrap" class="vc-cloud" title="Critical relative humidity of the derived clouds: no cloud up to this relative humidity, overcast at saturation (Sundqvist). Lower: more and thicker clouds." hidden><span>Cloud RH</span>
           <span class="vc-inline">
             <input id="vcCloudRh" type="range" min="50" max="99" step="1" value="80">
             <output id="vcCloudRhOut">80%</output>
@@ -297,41 +322,19 @@
           <input id="vcStream" type="checkbox" checked> Streamlines
         </label>
         <label class="vc-mode"><span>Move</span>
-          <select id="vcMode" title="How you move through the scene. Orbit: drag and zoom with the mouse, around a point ahead. Look around: you stay where you are, dragging turns the view, dragging with the right button moves you over the ground (with Shift up and down) and the wheel moves forward and back. Fly: like a plane with the keys (W/S throttle, arrows pitch and roll, A/D rudder); the mouse goes back to orbiting. Walk: over the ground like a person, gliding down to De Bilt and facing the KNMI (W/S forward and back, A/D step aside, arrows turn and look, drag to look around). Fly around: circle slowly around the data, with the animation while it plays. Fly around (as plane): fly through the data by itself like a fast plane, banking into its turns; a flight key takes over. Changing it leaves you where you are.">
+          <select id="vcMode" title="How you move through the scene. Orbit: drag and zoom with the mouse, around a point ahead. Look around: you stay where you are, dragging turns the view, dragging with the right button moves you over the ground (with Shift up and down) and the wheel moves forward and back. Fly: like a plane with the keys (W/S throttle, arrows pitch and roll, A/D rudder); the mouse goes back to orbiting. Walk: over the ground like a person, gliding down to De Bilt and facing the KNMI (W/S forward and back, A/D step aside, arrows turn and look, drag to look around). View from space: the camera goes to where all of the data is in view and stays there. Fly around (from space): circle slowly around the data from there, with the animation while it plays. Fly around (as plane): fly through the data by itself like a fast plane, banking into its turns; a flight key takes over. Changing it leaves you where you are.">
             <option value="orbit" selected>Orbit (mouse)</option>
             <option value="look">Look around (mouse)</option>
             <option value="fly">Fly (keys)</option>
             <option value="walk">Walk</option>
-            <option value="tour">Fly around</option>
-            <option value="tour-slow">Fly around slow</option>
+            <option value="tour-still">View from space (stationary)</option>
+            <option value="tour">Fly around (from space)</option>
+            <option value="tour-slow">Fly around (from space, slow)</option>
             <option value="tour-plane">Fly around (as plane)</option>
+            <option value="tour-plane-slow">Fly around (as plane, slow)</option>
           </select>
         </label>
         <input id="vcTour" type="checkbox" hidden><input id="vcWalk" type="checkbox" hidden>
-        <label id="vcWalkSpeedWrap" class="vc-walk-speed"><span>Pace</span>
-          <select id="vcWalkSpeed" title="Walking speed (used while Walk is on), as it feels (Shift: three times as fast). You are stretched like every height in the scene (5× per km, times the vertical scale), so you cover that much more of the map: at vertical ×2, 10× as much.">
-            <option value="540000">150 km/s</option>
-            <option value="5">walk 5 km/h</option>
-            <option value="15">run 15 km/h</option>
-            <option value="25">cycle 25 km/h</option>
-            <option value="100" selected>car 100 km/h</option>
-            <option value="300">train 300 km/h</option>
-            <option value="1000">jet 1000 km/h</option>
-            <option value="3600">1 km/s</option>
-            <option value="36000">10 km/s</option>
-            <option value="1800000">500 km/s</option>
-          </select>
-        </label>
-        <label id="vcWalkHeightWrap" class="vc-walk-speed"><span>Height</span>
-          <select id="vcWalkHeight" title="Your eyes above the ground while Walk is on, as for a person (stretched like every height in the scene)">
-            <option value="1.7">1.7 m (a person)</option>
-            <option value="5" selected>5 m</option>
-            <option value="20">20 m</option>
-            <option value="50">50 m (the KNMI tower)</option>
-            <option value="200">200 m</option>
-            <option value="1000">1 km</option>
-          </select>
-        </label>
         <label id="vcWalkVisibilityWrap" class="vc-walk-speed"><span>Visibility</span>
           <select id="vcWalkVisibility" title="How far you see over the map, walking, flying or orbiting: everything, the clouds and the sky too, fades into the haze of the air with its distance. Off: the haze as set under Appearance.">
             <option value="0" selected>off</option>
@@ -349,12 +352,20 @@
         </label>
       </div>
       <button id="vcCollapse" class="icon vc-collapse" title="Hide the view controls" aria-expanded="true">▴</button>
-      <button id="vcExpand" class="vc-expand" title="Show the view controls" hidden>▾ View</button>
+      <button id="vcExpand" class="icon vc-collapse" title="Show the view controls" hidden>▾</button>
     </div>
-    <div id="hud"></div>
-    <div id="flightInfo" class="flight-info" aria-live="off"></div>
-    <canvas id="minimap" class="minimap" hidden></canvas>
-    <div id="fps" class="fps" aria-live="off" title="Frames drawn per second, the longest time between two frames, and the main-thread time per frame (the page and three.js preparing the drawing; the graphics card works on after that). The view is only drawn when something changes: idle when nothing moves."></div>
+    <div class="info-stack">
+      <div id="hud"></div>
+      <div id="flightInfo" class="flight-info" aria-live="off"></div>
+      <div id="fps" class="fps" aria-live="off" title="Frames drawn per second, the longest time between two frames, and the main-thread time per frame (the page and three.js preparing the drawing; the graphics card works on after that). The view is only drawn when something changes: idle when nothing moves."></div>
+    </div>
+    <div id="minimapBox" class="minimap" hidden>
+      <canvas id="minimap"></canvas>
+      <button id="minimapClose" class="minimap-close" title="Hide the minimap and the HUD (Appearance → Minimap and HUD brings them back)" aria-label="Hide the minimap and the HUD">×</button>
+    </div>
+    <canvas id="compass" class="compass" hidden></canvas>
+    <canvas id="ledClock" class="led-clock" hidden></canvas>
+    <canvas id="ledFlight" class="led-clock" hidden></canvas>
     <div id="loadBlocks" class="load-blocks" aria-live="off">
       <div class="lb-top">
         <span class="lb-deck">

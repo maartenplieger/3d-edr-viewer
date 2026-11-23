@@ -38,12 +38,27 @@ body {
 
 header { position: relative; padding-right: 34px; }
 header h1 { font-size: 16px; margin: 0; }
-.panel-toggle { position: absolute; top: 0; right: 0; }
+/* The button that hides the panel stays in its top right corner while the panel scrolls */
+.panel-toggle { position: sticky; top: 0; float: right; z-index: 5; background: var(--panel-2); box-shadow: 0 0 0 4px var(--panel); }
 
-/* Panel hidden: the 3D view takes the whole width; ☰ in the view bar brings the panel back */
+/* Panel hidden: the 3D view takes the whole width; » in its top left corner brings the panel back */
 body.panel-hidden { grid-template-columns: 1fr; } /* the hidden panel leaves the grid, the view is the only column */
 body.panel-hidden #panel { display: none; }
-.view-controls .show-panel { font-size: 14px; padding: 1px 8px; }
+/* » in the top left corner of the view, on its own: the view bar starts beside it */
+.show-panel {
+  position: absolute;
+  top: 10px;
+  left: 12px;
+  z-index: 2;
+  height: 35px; /* as the view bar when it is one line */
+  padding: 0 9px;
+  font-size: 14px;
+  background: rgba(22, 28, 35, 0.86);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  backdrop-filter: blur(4px);
+}
+body.panel-hidden .view-controls { left: 50px; }
 header .sub { margin: 2px 0 10px; color: var(--muted); }
 
 details {
@@ -161,26 +176,36 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); }
 #view { position: relative; min-width: 0; min-height: 0; }
 #c { width: 100%; height: 100%; display: block; }
 
-#hud {
+/* The texts in the bottom right corner of the view, one block: what is shown (the HUD), where you are while
+   walking or flying, and the frame rate. Above the time line where that reaches under it. */
+.info-stack {
   position: absolute;
-  top: 10px;
   right: 12px;
+  bottom: 10px;
+  max-width: 320px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
   text-align: right;
-  font-size: 12px;
-  color: var(--muted);
   pointer-events: none;
   text-shadow: 0 1px 2px #000;
 }
+@media (max-width: 1740px) { body:not(.panel-hidden) .info-stack { bottom: 104px; } }
+@media (max-width: 1400px) { .info-stack { bottom: 104px; } }
+#hud {
+  font-size: 12px;
+  color: var(--muted);
+}
 #hud b { color: var(--text); }
-#hud { max-width: 320px; } /* wraps instead of running under the view bar */
 
 /* Controls floating in the 3D view, compact: labels beside their controls, one row on a wide view (wrapping on a
-   narrow one), collapsible to a small button (▴ / ▾ View) */
+   narrow one), collapsible to a small button in the top right corner (▴ / ▾) */
 .view-controls {
   position: absolute;
   top: 10px;
   left: 12px;
-  max-width: calc(100% - 24px - 340px); /* leave room for the HUD on the right */
+  right: 12px; /* across the view: its items are a grid of even columns */
   display: flex;
   align-items: flex-start;
   gap: 8px;
@@ -191,21 +216,24 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); }
   backdrop-filter: blur(4px);
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
 }
-.view-controls.collapsed { padding: 4px; gap: 4px; }
+/* Folded away: only its button, where the button to fold it was, in the top right corner */
+.view-controls.collapsed, body.panel-hidden .view-controls.collapsed { left: auto; padding: 5px 6px; }
 .view-controls.collapsed .vc-items { display: none; }
-.vc-items { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 14px; min-width: 0; }
-.view-controls label { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 11px; white-space: nowrap; }
-.view-controls select { width: auto; max-width: 220px; padding: 2px 5px; text-overflow: ellipsis; }
+/* A grid: every row the same number of columns (--vc-cols, as many as fit and the rows as even as they get, see
+   layoutViewBar), every item its name in a column of its own width and its control filling the rest of the cell,
+   so names and controls line up under each other */
+.vc-items { flex: 1; display: grid; grid-template-columns: repeat(var(--vc-cols, 6), minmax(0, 1fr)); align-items: center; gap: 5px 18px; min-width: 0; }
+.view-controls label { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--muted); font-size: 11px; white-space: nowrap; }
+.view-controls label > span:first-child { flex: none; width: 58px; overflow: hidden; text-overflow: ellipsis; }
+.view-controls select { flex: 1; width: auto; min-width: 0; padding: 2px 5px; text-overflow: ellipsis; }
 .view-controls input[type=number] { padding: 2px 5px; }
 .view-controls button.icon { padding: 1px 7px; line-height: 1.3; }
 .vc-collapse { flex: none; margin-left: auto; font-size: 11px; color: var(--muted); }
-.vc-expand { padding: 2px 9px; font-size: 12px; }
-.vc-inline { display: flex; align-items: center; gap: 4px; }
-.vc-time select { max-width: 150px; font-variant-numeric: tabular-nums; }
-.vc-threshold input[type=range], .vc-density input[type=range] { width: 110px; }
+.vc-inline { flex: 1; display: flex; align-items: center; gap: 4px; min-width: 0; }
+.vc-inline input[type=range] { flex: 1; width: auto; min-width: 36px; }
+.vc-time select { font-variant-numeric: tabular-nums; }
 #vcDensityOut { min-width: 4ch; font-size: 11px; color: var(--text); text-align: left; }
-.vc-threshold input[type=number] { width: 60px; }
-.vc-cloud input[type=range] { width: 90px; }
+.vc-threshold input[type=number] { flex: none; width: 58px; }
 #vcCloudRhOut { min-width: 4ch; font-size: 11px; color: var(--text); text-align: left; }
 .vc-check { color: var(--text) !important; font-size: 12px !important; }
 .vc-unit { color: var(--muted); font-size: 11px; min-width: 2ch; }
@@ -219,48 +247,71 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); }
 .lb-deck select { width: auto; padding: 2px 4px; font-size: 12px; }
 #vcAnimInfo { width: 5.5ch; flex: none; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .flight-info {
-  position: absolute;
-  right: 12px;
-  bottom: 30px; /* above the frame rate */
-  padding: 6px 10px;
-  background: rgba(22, 28, 35, 0.86);
-  border: 1px solid var(--border);
-  border-radius: 6px;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   color: var(--muted);
-  text-align: right;
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity 0.4s;
+  display: none;
 }
-.flight-info.visible { opacity: 1; }
-/* The minimap while walking or flying: bottom left, above the key help */
+.flight-info.visible { display: block; }
+/* The minimap: bottom left, above the key help */
 .minimap {
   position: absolute;
   left: 12px;
-  bottom: 112px; /* above the time line, which reaches under it in a narrow view */
+  bottom: 112px; /* above the time line where that reaches under it; lower where there is room beside it (updateMinimap) */
   border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  pointer-events: none;
+  transition: bottom 0.5s ease;
+}
+.minimap canvas { display: block; }
+/* A small × in its corner hides it */
+.minimap-close {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: rgba(15, 20, 25, 0.55);
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 14px;
+  cursor: pointer;
+  pointer-events: auto;
+}
+.minimap-close:hover { color: var(--text); background: rgba(15, 20, 25, 0.9); }
+/* The compass with the minimap: a strip at the top of the view, under the view controls */
+.compass {
+  position: absolute;
+  left: 50%;
+  top: 60px;
+  transform: translateX(-50%);
+  max-width: calc(100% - 24px);
+  padding: 2px 0;
+  background: rgba(15, 20, 25, 0.45);
   border-radius: 6px;
   pointer-events: none;
 }
-.flight-info b { color: var(--text); }
-@media (max-width: 1100px) { .flight-info { bottom: 90px; } } /* the HUD moves to the bottom right there */
-
-/* Frame rate: bottom right (bottom left on narrow screens, where the HUD takes the bottom right) */
-.fps {
+/* The clock beside the compass: the date and time shown, in lit segments, straight on the view */
+.led-clock {
   position: absolute;
-  right: 12px;
-  bottom: 10px;
+  left: 12px;
+  top: 60px;
+  pointer-events: none;
+}
+.flight-info b { color: var(--text); }
+
+/* Frame rate: the last line of the texts in the bottom right corner */
+.fps {
   color: var(--muted);
   font: 11px ui-monospace, monospace;
-  text-shadow: 0 1px 2px #000;
-  pointer-events: none;
   white-space: pre;
 }
 .fps b { color: var(--text); font-weight: normal; }
 .fps .slow { color: #ffb347; }
-@media (max-width: 1100px) { .fps { right: auto; left: 12px; } }
 
 /* While times are loading: a block per time of the run, filled as it loads */
 .load-blocks {
@@ -325,7 +376,7 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); }
   text-align: center;
 }
 @media (max-width: 1100px) { .keys-hint { display: none; } }
-@media (max-width: 1100px) { .view-controls { max-width: calc(100% - 24px); } #hud { top: auto; bottom: 10px; } }
+
 
 #tooltip {
   position: absolute;

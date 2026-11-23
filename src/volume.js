@@ -409,12 +409,18 @@ export function createVolumeMaterial(shared) {
         vec3 tmin = min(t0, t1), tmax = max(t0, t1);
         return vec2(max(max(tmin.x, tmin.y), tmin.z), min(min(tmax.x, tmax.y), tmax.z));
       }
-      // Value at p (averaged over valid neighbours only); valid receives the validity weight.
+      // Value at p (averaged over valid neighbours only); valid receives the validity weight. What was read of the
+      // two times is kept (readA, readB), for transferAt of the same sample.
+      vec2 readA = vec2(0.0), readB = vec2(0.0);
       float sampleVol(vec3 p, out float valid) {
         vec3 tc = (p * (texSize - 1.0) + 0.5) / texSize;
         vec2 s = texture(vol, tc + advA).rg;
+        readA = s;
         // Between two times: both (value × validity, validity) pairs mixed, so where only one has data that one counts
-        if (blend > 0.0) s = mix(s, texture(vol2, tc + advB).rg, blend);
+        if (blend > 0.0) {
+          readB = texture(vol2, tc + advB).rg;
+          s = mix(s, readB, blend);
+        }
         valid = s.g;
         return s.r / max(s.g, 1e-4);
       }
@@ -491,11 +497,10 @@ export function createVolumeMaterial(shared) {
       }
 
       // Opacity and colour at p, where the value is v: of v, or with dissolve between two times those of each
-      // time's own value, mixed
+      // time's own value, mixed. Right after sampleVol(p, …): it uses what that read.
       float transferAt(vec3 p, float v, out vec3 col) {
         if (dissolve < 0.5 || blend <= 0.0) return transfer(v, col);
-        vec3 tc = (p * (texSize - 1.0) + 0.5) / texSize;
-        vec2 sa = texture(vol, tc + advA).rg, sb = texture(vol2, tc + advB).rg;
+        vec2 sa = readA, sb = readB;
         vec3 ca = isoColors[0], cb = isoColors[0];
         float wa = sa.g > 0.5 ? transfer(sa.r / sa.g, ca) * (1.0 - blend) : 0.0;
         float wb = sb.g > 0.5 ? transfer(sb.r / sb.g, cb) * blend : 0.0;

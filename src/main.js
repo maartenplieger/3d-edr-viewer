@@ -50,7 +50,7 @@ function windPairOf(collection) {
 // Derived parameter: cloud fraction (%) from the air temperature and the dew point (see clouds.js). Offered when a
 // collection has both air_temperature… and dew_point_temperature… (any separator, same suffix). The cube worker
 // adds the relative humidity; the cloud fraction follows from it for the critical relative humidity in the view bar
-// (Clouds from RH), see ensureCloud.
+// (Cloud RH in the view bar), see ensureCloud.
 const CLOUD_OPTION = '__cloud__';
 // The same clouds, moving with the wind between two times of an animation instead of fading from the one into the
 // other (see windVolume): for collections that also have the wind speed and direction
@@ -178,13 +178,13 @@ const GATEWAY_DINI_COLLECTION = 'https://geoweb-adaguc-tyk-gateway.geoweb.knmi.c
 // the auto range); walk: start walking (see startWalk) once the data is shown; frameTime: the animation's time per
 // frame in ms (one of the view's choices: 250, 500, 1000, 2000, 4000, 8000); walkHeight: the walker's eyes in m (one of the
 // Height choices); visibility: the visibility in km (one of the choices of Visibility; presets without it switch it off); box: false hides the box around
-// the data; minimap: true shows the minimap while walking or flying; featured: listed on top, the others under
-// "More presets"; realLight: true lights the scene as it really is at the time (with sun: true); prefetch: the times loaded ahead while animating (1–3, default 2); bgLoad: true loads the other
+// the data; minimap: true shows the minimap and the compass; featured: listed on top, the others under
+// "More presets"; play: true starts the animation; smooth: true switches Smooth (30 fps) on; realLight: true lights the scene as it really is at the time (with sun: true); prefetch: the times loaded ahead while animating (1–3, default 2); bgLoad: true loads the other
 // times in the background while not animating (presets without it switch that off).
 const PRESETS = [
   {
     name: 'Jet stream – DINI (uwcw-ha-det-dini-5p5km, geoservices)',
-    description: 'KNMI UWCW HARMONIE DINI 5.5 km from geoservices.knmi.nl, on its native rotated pole grid: wind speed on the full domain, every 4th model level from level 4, 4×4 averaged, volume filled above 50 kt, vertical scale ×5',
+    description: 'KNMI UWCW HARMONIE DINI 5.5 km from geoservices.knmi.nl, on its native rotated pole grid: wind speed on the full domain, every 4th model level from level 4, 4×4 averaged, volume filled above 50 kt, vertical scale ×3',
     collectionUrl: DEFAULT_COLLECTION,
     crs: 'native', // the model's rotated pole grid, without resampling to lon/lat
     bbox: 'full',
@@ -197,7 +197,7 @@ const PRESETS = [
     volStyle: '0', // 0 = fill above, 1 = fill below, 2 = band
     threshold: 50,
     density: 2.2,
-    vscale: 5,
+    vscale: 3,
     sky: true,
     earth: true,
     globe: false,
@@ -287,7 +287,7 @@ const PRESETS = [
     featured: true,
     prefetch: 3, // 3 times ahead while animating
     bgLoad: true, // and the other times in the background while not
-    description: 'KNMI UWCW HARMONIE DINI 5.5 km from the adaguc-server behind the KNMI geoweb gateway, on its native rotated pole grid: wind speed on the full domain, every 4th model level from level 4, every 4th cell chosen by the server, volume filled above 50 kt, vertical scale ×5',
+    description: 'KNMI UWCW HARMONIE DINI 5.5 km from the adaguc-server behind the KNMI geoweb gateway, on its native rotated pole grid: wind speed on the full domain, every 4th model level from level 4, every 4th cell chosen by the server, volume filled above 50 kt, vertical scale ×3',
     collectionUrl: GATEWAY_DINI_COLLECTION,
     crs: 'native',
     bbox: 'full',
@@ -301,7 +301,7 @@ const PRESETS = [
     volStyle: '0',
     threshold: 50,
     density: 2.2,
-    vscale: 5,
+    vscale: 3,
     sky: true,
     earth: true,
     globe: false,
@@ -426,6 +426,15 @@ const PRESETS = [
   // 20-minute test under constant load, after the gateway's autoscaling had added capacity (loads 25% faster after
   // 5–10 min): 16 s in 4 requests, 17–19 s in 2, 20 s in 8 or 11, 23 s in one.
   cloudsFromSpace('KNMI geoweb gateway', GATEWAY_DINI_COLLECTION, { levelsPerRequest: 11, featured: true, prefetch: 3, bgLoad: true }),
+  // The same clouds from a plane: flying through them by itself, in the light of the time
+  cloudsFromSpace('KNMI geoweb gateway', GATEWAY_DINI_COLLECTION, {
+    name: 'Clouds by plane – DINI sounding, KNMI geoweb gateway',
+    description: 'The clouds moving with the wind on the globe, seen from a plane that flies through them by itself (Fly around as plane, slow), in the light there really is at the shown time (Realistic light), with the animation playing at 8 s per time: cloud fraction from temperature and dew point, filled above 80.5%, vertical scale ×1, 150 km visibility',
+    levelsPerRequest: 11, featured: true, prefetch: 3, bgLoad: true,
+    gridCells: false, realLight: true, tour: 'plane-slow',
+    frameTime: 8000, play: true, // the animation starts, 8 s per time
+    smooth: true, // always moving: 30 frames a second matter more than the last pixel of the clouds
+  }),
 ];
 const KM_SCALE = 5; // world units per km of altitude in pressure-altitude mode
 const MAX_ISO_LINES = 4;
@@ -488,6 +497,112 @@ function movingFrame(now) {
 }
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x0f1419);
+
+// Smooth (Appearance → Smooth, 30 fps): the volumes (the clouds, a jet stream) are drawn with fewer pixels and
+// scaled up over the rest of the view, which stays sharp: the map, the lines, the labels, the sky. A volume costs
+// per pixel (every pixel is a ray through the data, with tens of samples), the rest of the scene next to nothing,
+// and a volume is soft, so it loses little. As many pixels as keep the view at 30 frames a second or more: the
+// scale goes down quickly when frames take long and up again slowly (so it does not swing), and when the view
+// stands still it is drawn once more with all pixels.
+// How: the volumes are drawn into a smaller picture of their own. First the rest of the scene into it, only for
+// its depth (so what stands in front of a volume still hides it; its colours are wiped), then the volumes, which
+// are on a layer of their own (1) meanwhile; then the scene as always, without the volumes, and the small picture
+// over it. The picture holds colour times opacity, which is what scaling up and laying over need.
+const SMOOTH = { fps: 30, lowest: 0.2 };
+const smooth = {
+  scale: 1, shown: 1, last: 0, ms: 0, frames: 0, calm: 0, idle: 0, sharp: false,
+  target: null, size: new THREE.Vector2(), clear: new THREE.Color(),
+  scene: new THREE.Scene(), camera: new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1), quad: null,
+};
+smooth.quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({
+  uniforms: { map: { value: null } },
+  vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+  fragmentShader: 'uniform sampler2D map; varying vec2 vUv; void main() { gl_FragColor = texture2D(map, vUv); }',
+  depthTest: false, depthWrite: false, transparent: true,
+  blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
+  blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
+}));
+smooth.quad.frustumCulled = false;
+smooth.scene.add(smooth.quad);
+// The volumes that are drawn: the main one and those of the extra layers
+function shownVolumes() {
+  const out = [];
+  if (state.volume && volumeGroup.visible) out.push(state.volume.mesh);
+  for (const layer of state.layers) if (layer.mesh?.visible) out.push(layer.mesh);
+  return out;
+}
+// Draws the view: as always, or with Smooth the volumes with fewer pixels
+function drawView(now) {
+  const volumes = shownVolumes();
+  const on = $('smoothOn').checked && volumes.length > 0;
+  const scale = !on || smooth.sharp ? 1 : smooth.scale;
+  smooth.shown = scale;
+  if (on && !smooth.sharp) smoothPace(now);
+  else smooth.last = 0;
+  smooth.sharp = false;
+  smooth.idle = 0;
+  for (const mesh of volumes) mesh.layers.set(scale < 1 ? 1 : 0);
+  if (scale >= 1) {
+    renderer.render(scene, camera);
+    return;
+  }
+  const size = renderer.getDrawingBufferSize(smooth.size);
+  const w = Math.max(1, Math.round(size.x * scale)), h = Math.max(1, Math.round(size.y * scale));
+  smooth.target ??= new THREE.WebGLRenderTarget(w, h, { depthBuffer: true });
+  if (smooth.target.width !== w || smooth.target.height !== h) smooth.target.setSize(w, h);
+  // The depth of the scene, without the sky (which has none)
+  const background = scene.background, sky = [skyGroup, celestialGroup, sunGroup], skyShown = sky.map((o) => o.visible);
+  for (const o of sky) o.visible = false;
+  renderer.setRenderTarget(smooth.target);
+  renderer.render(scene, camera);
+  renderer.getClearColor(smooth.clear);
+  const clearAlpha = renderer.getClearAlpha();
+  renderer.setClearColor(0x000000, 0);
+  renderer.clear(true, false, false);
+  // The volumes over nothing
+  scene.background = null;
+  renderer.autoClear = false;
+  camera.layers.set(1);
+  renderer.render(scene, camera);
+  camera.layers.set(0);
+  scene.background = background;
+  renderer.setClearColor(smooth.clear, clearAlpha);
+  sky.forEach((o, n) => { o.visible = skyShown[n]; });
+  // The scene, and the volumes over it
+  renderer.setRenderTarget(null);
+  renderer.autoClear = true;
+  renderer.render(scene, camera);
+  smooth.quad.material.uniforms.map.value = smooth.target.texture;
+  renderer.autoClear = false;
+  renderer.render(smooth.scene, smooth.camera);
+  renderer.autoClear = true;
+}
+// The scale of the volumes by how long frames take: measured over frames that follow each other (a pause in
+// drawing in between, when nothing changed, does not count: see smoothIdle), however long they take
+function smoothPace(now) {
+  if (smooth.last) { smooth.ms += Math.min(now - smooth.last, 2000); smooth.frames++; }
+  smooth.last = now;
+  if (smooth.frames < (smooth.ms > 300 ? 2 : 8)) return; // at once when frames take very long
+  const ms = smooth.ms / smooth.frames, budget = 1000 / SMOOTH.fps;
+  smooth.ms = smooth.frames = 0;
+  let scale = smooth.scale;
+  if (ms > budget * 1.1) {
+    // The time goes with the number of pixels, the square of the scale; not all the way at once
+    smooth.calm = 0;
+    scale *= THREE.MathUtils.clamp(Math.sqrt(budget / ms), 0.55, 0.95);
+  } else if (ms < budget * 0.8 && scale < 1 && ++smooth.calm >= 4) {
+    smooth.calm = 0;
+    scale *= 1.08;
+  }
+  smooth.scale = THREE.MathUtils.clamp(Math.round(scale * 20) / 20, SMOOTH.lowest, 1); // in steps of 5%
+}
+// A turn of the drawing loop without anything to draw: after a few of them the view is drawn once more, sharp
+function smoothIdle() {
+  smooth.last = 0; // the next frame does not follow the last one
+  if (smooth.shown >= 1 || ++smooth.idle < 3) return;
+  smooth.sharp = true;
+  requestRender(1);
+}
 const camera = new THREE.PerspectiveCamera(45, 1, 1, 10000);
 camera.up.set(0, 0, 1);
 camera.position.set(-150, -450, 300);
@@ -1003,15 +1118,16 @@ function localUp(out) {
 // a distance where all the data is in view (or stays further out) at a moderate elevation; after that, dragging
 // and zooming change the circle and it goes on from there.
 const TOUR = { period: 120, bob: THREE.MathUtils.degToRad(6), bobPeriod: 40, settle: 3 };
-// slow: Fly around slow, a turn in four times as long
+// slow: Fly around slow, a turn in four times as long; still: View from space, the same place to look from (all of
+// the data in view, from where you were looking) without circling: the camera goes there and stays
 const TOUR_SLOW = 4;
-const tour = { active: false, slow: false, plane: false, time: 0, settle: 0, distance: 0, elevation: 0, shown: null };
+const tour = { active: false, slow: false, still: false, plane: false, time: 0, settle: 0, distance: 0, elevation: 0, shown: null };
 // Fly around as a plane (Move): the camera flies through the data by itself, like a fast plane on autopilot. Its
 // course is a figure of eight over the data area (PLANE.across and PLANE.along of its width and depth), a lap in
 // PLANE.period seconds, climbing and descending between PLANE.low and PLANE.high of the data's height; the nose
 // points along the course, a little down (PLANE.nose), and it banks into its turns, more the tighter they are. On
 // the globe the same course lies over the curved data. It starts from where the camera is, easing onto the course
-// in PLANE.settle seconds. A flight key takes over from the autopilot as it flies; the mouse goes back to orbiting
+// in PLANE.settle seconds. Slow: the same course in TOUR_SLOW times as long, banking less. A flight key takes over from the autopilot as it flies; the mouse goes back to orbiting
 // (or looking around).
 const PLANE = {
   period: 150, across: 0.36, along: 0.22, low: 0.3, high: 0.5, climbs: 2, settle: 4,
@@ -1032,7 +1148,8 @@ function planeAt(t, out) {
   return out.set(x, y, z * vscale());
 }
 function planeTour(progress, dt) {
-  tour.time += progress;
+  const slow = tour.slow ? TOUR_SLOW : 1; // Fly around as a plane, slow: the same course in four times as long
+  tour.time += progress / slow;
   const { a, b, c, f1, f2, up, left, m, o, q } = planeTmp;
   planeAt(tour.time, a);
   planeAt(tour.time + PLANE.ahead, b);
@@ -1041,7 +1158,7 @@ function planeTour(progress, dt) {
   f2.subVectors(c, b).normalize();
   upAt(a, up);
   // Banking into the turn: by how fast the course turns (to the left: the left wing down)
-  const turn = Math.atan2(left.crossVectors(f1, f2).dot(up), f1.dot(f2)) / PLANE.ahead; // rad/s, left positive
+  const turn = Math.atan2(left.crossVectors(f1, f2).dot(up), f1.dot(f2)) / (PLANE.ahead * slow); // rad/s, left positive
   const bank = THREE.MathUtils.clamp(Math.atan(turn * PLANE.bank), -PLANE.maxBank, PLANE.maxBank);
   left.crossVectors(up, f1).normalize();
   // The nose a little down, for the ground and the clouds below; on the globe as far down as the horizon lies
@@ -1141,6 +1258,7 @@ function updateTour(dt) {
   const progress = tourProgress(dt);
   if (!progress && tour.settle >= 1) return false; // the animation stands still: so does the camera
   if (tour.plane) return planeTour(progress, dt);
+  if (tour.still && tour.settle >= 1) return false; // View from space: there, and staying
   const prevTime = tour.time;
   tour.time += progress;
   const off = toAxisFrame(tourTmp.off.copy(camera.position).sub(controls.target)); // z along the camera's up
@@ -1155,9 +1273,11 @@ function updateTour(dt) {
     el += (tour.elevation - el) * k;
   }
   // Around, and a little up and down
-  az -= ((2 * Math.PI) / (TOUR.period * (tour.slow ? TOUR_SLOW : 1))) * progress;
-  const w = (2 * Math.PI) / TOUR.bobPeriod;
-  el += TOUR.bob * (Math.sin(tour.time * w) - Math.sin(prevTime * w));
+  if (!tour.still) {
+    az -= ((2 * Math.PI) / (TOUR.period * (tour.slow ? TOUR_SLOW : 1))) * progress;
+    const w = (2 * Math.PI) / TOUR.bobPeriod;
+    el += TOUR.bob * (Math.sin(tour.time * w) - Math.sin(prevTime * w));
+  }
   el = tour.earth
     ? THREE.MathUtils.clamp(el, THREE.MathUtils.degToRad(-80), THREE.MathUtils.degToRad(80))
     : THREE.MathUtils.clamp(el, THREE.MathUtils.degToRad(2), THREE.MathUtils.degToRad(85));
@@ -1169,11 +1289,12 @@ function updateTour(dt) {
 function startFlight() {
   if (flight.active || !state.geo) return;
   // From the autopilot (Fly around as a plane) the keys take over at the speed it flew
-  const planeSpeed = tour.plane ? planeTmp.a.distanceTo(planeTmp.b) / PLANE.ahead : 0;
+  const planeSpeed = tour.plane ? planeTmp.a.distanceTo(planeTmp.b) / (PLANE.ahead * (tour.slow ? TOUR_SLOW : 1)) : 0;
   if (tour.active) stopTour(); // the keys take over
   leaveLook();
   flight.speed = planeSpeed;
   flight.active = true;
+  $('minimapOn').checked = true; // flying yourself: the minimap and the compass come with it, as on foot
   controls.enabled = false;
   flight.q.copy(camera.quaternion);
   flight.targetDistance = Math.max(camera.position.distanceTo(controls.target), state.geo.ext * 0.05);
@@ -1501,11 +1622,21 @@ function walkLayers(on) {
       m.polygonOffsetFactor = on ? 0 : m.userData.offsetFactor;
     }
   }
+  placeKnmiTower(layersLifted);
+}
+// The labels along the box: smaller while flying around by itself (a third: the box is the whole view there, and
+// its labels with it) and while walking (a quarter, and after it while the ground is still laid for it). Every
+// frame: the labels are made again with a new area or vertical scale.
+const TOUR_LABEL_SCALE = 1 / 3;
+function sizeLabels() {
+  const k = tour.active && !tour.still ? TOUR_LABEL_SCALE : layersLifted ? WALK.labelScale : 1;
   for (const label of labelGroup.children) {
     const base = (label.userData.baseScale ??= label.scale.clone());
-    label.scale.copy(base).multiplyScalar(on ? WALK.labelScale : 1);
+    if (label.userData.sized !== k) {
+      label.userData.sized = k;
+      label.scale.copy(base).multiplyScalar(k);
+    }
   }
-  placeKnmiTower(layersLifted);
 }
 
 // The KNMI tower in De Bilt with its white radar dome, a reference for size while walking: the antenna, in the
@@ -1915,6 +2046,7 @@ function startWalk() {
   if (tour.active) stopTour();
   endFlight();
   leaveLook();
+  $('minimapOn').checked = true; // on foot the minimap and the compass show where you are and which way you look
   walkLayers(true);
   const to = walkLandingPoint();
   // Facing the KNMI tower, at the landing point
@@ -2107,19 +2239,12 @@ function updateFlightInfo(now) {
     z = p.z / vscale();
   }
   if (walk.active) {
-    const fwd = walk.fwd;
-    let heading = (THREE.MathUtils.radToDeg(Math.atan2(fwd.x, fwd.y)) + 360) % 360;
-    if (globe) {
-      // On the globe against true north: the direction to a point a little further north
-      const ahead = walkTmp.right.copy(p).addScaledVector(fwd, 1), a = globe.unplace(ahead.x, ahead.y, ahead.z);
-      const dLat = a.lat - lat, dLon = ((a.lon - lon + 540) % 360 - 180) * Math.cos((lat * Math.PI) / 180);
-      heading = (THREE.MathUtils.radToDeg(Math.atan2(dLon, dLat)) + 360) % 360;
-    }
+    const heading = viewBearing(); // against true north, as the compass
     const kmh = Math.hypot(walk.pace, walk.side) * 3600, felt = kmh / walkStretch(); // over the map, and as it feels
     const above = (altitudeOf(p) - groundUnder(p)) / (KM_SCALE * (globe ? globe.vscale : vscale())); // km
     el.innerHTML = `${fmt(Math.abs(lat), 3)}°${lat >= 0 ? 'N' : 'S'} ${fmt(Math.abs(lon), 3)}°${lon >= 0 ? 'E' : 'W'}` +
       `${walk.landing || Math.abs(above - eyeKm()) > eyeKm() * 0.2 ? ` · ${above >= 1 ? `${fmt(above, 1)} km` : `${fmt(above * 1000, 0)} m`} up` : ' · on foot'}<br>` +
-      `<b>${fmtPace(felt)}</b>${kmh > 0 ? ` (${fmtPace(kmh)} over the map)` : ''}${walk.pace < 0 ? ' backwards' : ''} · heading ${fmt(heading, 0)}°${g.proj && !globe ? ' (grid)' : ''}<br>` +
+      `<b>${fmtPace(felt)}</b>${kmh > 0 ? ` (${fmtPace(kmh)} over the map)` : ''}${walk.pace < 0 ? ' backwards' : ''} · heading ${fmt(heading, 0)}°<br>` +
       `looking ${fmt(Math.abs(THREE.MathUtils.radToDeg(walk.pitch)), 0)}° ${walk.pitch >= 0 ? 'up' : 'down'}`;
     return;
   }
@@ -2135,17 +2260,17 @@ function updateFlightInfo(now) {
   // Attitude of the plane: heading, pitch and bank (±180° upside down), from its axes and the local vertical
   const up = localUp(flyTmp.up), fwd = flyTmp.fwd.set(0, 0, -1).applyQuaternion(camera.quaternion);
   const right = flyTmp.right.set(1, 0, 0).applyQuaternion(camera.quaternion), bodyUp = flyTmp.bodyUp.set(0, 1, 0).applyQuaternion(camera.quaternion);
-  const heading = (THREE.MathUtils.radToDeg(Math.atan2(fwd.x, fwd.y)) + 360) % 360;
+  const heading = viewBearing(); // against true north, as the compass
   const pitch = THREE.MathUtils.radToDeg(Math.asin(THREE.MathUtils.clamp(fwd.dot(up), -1, 1)));
   const bank = THREE.MathUtils.radToDeg(Math.atan2(-right.dot(up), bodyUp.dot(up)));
   const speed = flight.speed; // scene units are km horizontally
   el.innerHTML = `${fmt(Math.abs(lat), 3)}°${lat >= 0 ? 'N' : 'S'} ${fmt(Math.abs(lon), 3)}°${lon >= 0 ? 'E' : 'W'} · ${height}<br>` +
-    `speed <b>${fmtPace(Math.abs(speed) * 3600)}</b>${speed < 0 ? ' backwards' : ''} · heading ${fmt(heading, 0)}°${g.proj ? ' (grid)' : ''}<br>` +
+    `speed <b>${fmtPace(Math.abs(speed) * 3600)}</b>${speed < 0 ? ' backwards' : ''} · heading ${fmt(heading, 0)}°<br>` +
     `pitch ${fmt(pitch, 0)}° · bank ${fmt(bank, 0)}°${Math.abs(bank) > 90 ? ' (upside down)' : ''}`;
 }
 
 // ---------------------------------------------------------------- minimap
-// A small map in the view while walking or flying (Appearance → Minimap): the data area as a rectangle, coastlines
+// A small map in the view (Appearance → Minimap and HUD): the data area as a rectangle, coastlines
 // and borders, the KNMI and other weather services, where you are and which way you look, and what you can see: a wedge as wide as the view,
 // as long as the visibility when one is set (otherwise a third of the area, fading out). In the scene's flat x and
 // y (km over the map, also on the globe). The map itself is drawn once per area, the rest when you move.
@@ -2162,12 +2287,246 @@ const MET_OFFICES = [
   { name: 'ECMWF', lon: 11.3594, lat: 44.5206 }, // Bologna, Tecnopolo
 ];
 const MINIMAP_WIDTH = 210;
-const minimapShown = () => $('minimapOn').checked && !!state.geo && !!state.grid && (walk.active || flight.active || layersLifted);
+const minimapShown = () => $('minimapOn').checked && !!state.geo && !!state.grid; // in every way of moving
 // The flat scene x, y of a scene point (on the globe from where it is on the Earth)
 function flatXY(p) {
   if (!globe) return [p.x, p.y];
   const u = globe.unplace(p.x, p.y, p.z);
   return [u.x, u.y];
+}
+
+// The compass with the minimap: a strip at the top of the view with the directions you look at, as in a game. The
+// one you look at is in the middle (and under it in degrees), with 50° to either side: north, east, south and west,
+// the four between them, a number every 30° and a mark every 5°. Against true north, also on a rotated grid and on
+// the globe. Looking straight down (or up) it is the direction the top of the view points at.
+const COMPASS = { width: 440, height: 40, span: 100 }; // px, and the degrees across it
+const compass = { key: '', at: 0, up: new THREE.Vector3(), dir: new THREE.Vector3(), o: new THREE.Vector3(), north: new THREE.Vector3(), east: new THREE.Vector3() };
+// The direction of the view over the ground, in degrees clockwise from true north
+function viewBearing() {
+  const { up, dir, o, north, east } = compass, p = camera.position;
+  upAt(p, up);
+  dir.set(0, 0, -1).applyQuaternion(camera.quaternion);
+  const steep = dir.dot(up);
+  if (Math.abs(steep) > 0.985) dir.set(0, steep > 0 ? -1 : 1, 0).applyQuaternion(camera.quaternion); // straight down or up: by the top of the view
+  let lon, lat;
+  if (globe) ({ lon, lat } = globe.unplace(p.x, p.y, p.z));
+  else {
+    const { lon0, lat0, kx, ky } = state.geo, x = lon0 + p.x / kx, y = lat0 + p.y / ky;
+    [lon, lat] = state.grid.proj ? state.grid.proj.toGeo(x, y) : [x, y];
+  }
+  lat = THREE.MathUtils.clamp(lat, -89.9, 89.89);
+  sceneAtLonLat(lon, lat, o);
+  sceneAtLonLat(lon, lat + 0.01, north).sub(o);
+  north.addScaledVector(up, -north.dot(up)).normalize();
+  east.crossVectors(north, up);
+  return (THREE.MathUtils.radToDeg(Math.atan2(dir.dot(east), dir.dot(north))) + 360) % 360;
+}
+// The clock beside the compass: the date and time shown (UTC, the moment of the animation, also between two times) in
+// the lit segments of a digital clock: seven per figure, the unlit ones faintly there, slanted, with a glow. The
+// date smaller, the time large.
+const LED_SEGMENTS = { 0: 'abcdef', 1: 'bc', 2: 'abdeg', 3: 'abcdg', 4: 'bcfg', 5: 'acdfg', 6: 'acdefg', 7: 'abc', 8: 'abcdefg', 9: 'abcdfg', '-': 'g' };
+const LED = { width: 258, height: 40, lit: '#b8c8da', glow: 'rgba(184, 200, 218, 0.75)', unlit: 'rgba(184, 200, 218, 0.08)', edge: 'rgba(8, 12, 18, 0.75)' }; // lit: the colour of the compass' letters
+const ledClock = { key: '', under: false };
+// One figure (or - : .) of w × h px with segments t thick, its top left at x, y; returns its width
+function ledChar(ctx, ch, x, y, w, h, t) {
+  if (ch === ' ') return w * 0.6;
+  if (ch === ':' || ch === '.') {
+    for (const [colour, blur] of [[LED.edge, t * 1.2], [LED.lit, t * 2.2]]) {
+      ctx.fillStyle = colour;
+      ctx.shadowColor = colour === LED.edge ? LED.edge : LED.glow;
+      ctx.shadowBlur = blur;
+      for (const f of ch === ':' ? [0.3, 0.7] : [1 - t / (2 * h)]) ctx.fillRect(x + t * 0.3, y + h * f - t / 2, t, t);
+    }
+    ctx.shadowBlur = 0;
+    return t * 1.6;
+  }
+  const x0 = x + t / 2, x1 = x + w - t / 2, y0 = y + t / 2, ym = y + h / 2, y1 = y + h - t / 2, gap = 0.6;
+  // A bar between two points, pointed at its ends
+  const bar = (ax, ay, bx, by) => {
+    const horizontal = ay === by, a = t / 2;
+    ctx.beginPath();
+    if (horizontal) {
+      ctx.moveTo(ax + gap, ay); ctx.lineTo(ax + gap + a, ay - a); ctx.lineTo(bx - gap - a, by - a);
+      ctx.lineTo(bx - gap, by); ctx.lineTo(bx - gap - a, by + a); ctx.lineTo(ax + gap + a, ay + a);
+    } else {
+      ctx.moveTo(ax, ay + gap); ctx.lineTo(ax + a, ay + gap + a); ctx.lineTo(bx + a, by - gap - a);
+      ctx.lineTo(bx, by - gap); ctx.lineTo(bx - a, by - gap - a); ctx.lineTo(ax - a, ay + gap + a);
+    }
+    ctx.fill();
+  };
+  const segments = { a: [x0, y0, x1, y0], b: [x1, y0, x1, ym], c: [x1, ym, x1, y1], d: [x0, y1, x1, y1], e: [x0, ym, x0, y1], f: [x0, y0, x0, ym], g: [x0, ym, x1, ym] };
+  const lit = LED_SEGMENTS[ch] ?? '';
+  for (const [name, ends] of Object.entries(segments)) {
+    const on = lit.includes(name);
+    if (on) {
+      // A dark edge first, so the figures read on a light sky too (it does not show on a dark one)
+      ctx.fillStyle = ctx.shadowColor = LED.edge;
+      ctx.shadowBlur = t * 1.2;
+      bar(...ends);
+      ctx.shadowColor = LED.glow;
+    }
+    ctx.fillStyle = on ? LED.lit : LED.unlit;
+    ctx.shadowBlur = on ? t * 2.2 : 0;
+    bar(...ends);
+  }
+  ctx.shadowBlur = 0;
+  return w;
+}
+function ledText(ctx, text, x, y, w, h, t) {
+  for (const ch of text) x += ledChar(ctx, ch, x, y, w, h, t) + t * 1.1;
+  return x;
+}
+// How wide ledText draws a text
+const ledWidth = (text, w, t) => [...text].reduce((sum, ch) => sum + (ch === ' ' ? w * 0.6 : ch === ':' || ch === '.' ? t * 1.6 : w) + t * 1.1, 0);
+// A unit (or UTC) in plain letters after the figures: seven segments cannot make a T, a k or an m
+function ledUnit(ctx, text, x) {
+  ctx.font = '600 10px system-ui, sans-serif';
+  ctx.textBaseline = 'alphabetic';
+  ctx.shadowColor = LED.edge;
+  ctx.shadowBlur = 3;
+  ctx.fillStyle = LED.edge;
+  ctx.fillText(text, x, 32);
+  ctx.fillStyle = LED.lit;
+  ctx.fillText(text, x, 32);
+  ctx.shadowColor = LED.glow;
+  ctx.shadowBlur = 0;
+  return x + ctx.measureText(text).width;
+}
+// The same canvas set-up for the clock and for the speed and height: its size, cleared, slanted, with the glow
+function ledCanvas(canvas, left, top) {
+  const { width: W, height: H } = LED, dpr = Math.min(window.devicePixelRatio || 1, 2);
+  if (canvas.width !== W * dpr) {
+    canvas.width = W * dpr;
+    canvas.height = H * dpr;
+    canvas.style.width = `${W}px`;
+    canvas.style.height = `${H}px`;
+  }
+  canvas.style.left = `${left}px`;
+  canvas.style.top = `${top}px`;
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  ctx.setTransform(dpr, 0, -0.14 * dpr, dpr, 0.14 * H * dpr, 0); // slanted, as the figures of a clock are
+  ctx.shadowColor = LED.glow;
+  return ctx;
+}
+// top: of the compass; right of it, up to rightEnd, or under it where there is no room beside it (the view is narrow, or the text
+// in the bottom right corner reaches that far up)
+function updateLedClock(top, rightEnd) {
+  const canvas = $('ledClock'), viewBox = $('view').getBoundingClientRect(), view = viewBox.width;
+  const beside = view / 2 + COMPASS.width / 2 + 14;
+  const hud = $('hud').getBoundingClientRect();
+  const hudInTheWay = hud.width > 0 && hud.left - viewBox.left < beside + LED.width + 8 && hud.bottom - viewBox.top > top && hud.top - viewBox.top < top + LED.height;
+  const fits = beside + LED.width + 8 <= Math.min(view, rightEnd) && !hudInTheWay;
+  const iso = new Date(Math.round(skyTime() / 60000) * 60000).toISOString(); // 2026-11-23T12:07:00.000Z
+  const key = `${iso} ${top} ${view} ${fits}`;
+  if (key === ledClock.key) return;
+  ledClock.key = key;
+  const ctx = ledCanvas(canvas, fits ? beside : Math.max(8, (view - LED.width) / 2), fits ? top : top + COMPASS.height + 10);
+  let x = 8;
+  x = ledText(ctx, iso.slice(0, 10), x, 17, 8, 15, 2) + 8; // the date
+  x = ledText(ctx, iso.slice(11, 16), x, 7, 14, 25, 3.2) + 4; // the time
+  ledUnit(ctx, 'UTC', x);
+  ledClock.under = !fits;
+}
+
+// The speed and the height above the ground, left of the compass in the same lit figures. The speed is what the
+// camera really covers over the map, measured four times a second, however it moves (walking, flying, flying around
+// by itself, with the mouse); while walking it is the pace as it feels (the walker is stretched like every height,
+// and covers that much more of the map). The height is in km, or m below 1 km.
+const hudMotion = { p: new THREE.Vector3(), t: 0, kmh: 0, key: '' };
+function hudSpeed(now) {
+  const m = hudMotion, p = camera.position;
+  if (!m.t) { m.p.copy(p); m.t = now; }
+  const dt = (now - m.t) / 1000;
+  if (dt >= 0.25) {
+    const [x0, y0] = flatXY(m.p), [x1, y1] = flatXY(p);
+    const kmh = (Math.hypot(x1 - x0, y1 - y0) / dt) * 3600 / (walk.active ? walkStretch() : 1);
+    m.kmh = kmh < 1e-3 ? 0 : 0.5 * (m.kmh + kmh); // a little smoothed; standing still at once
+    m.p.copy(p);
+    m.t = now;
+  }
+  return m.kmh;
+}
+function updateLedFlight(now, top) {
+  const canvas = $('ledFlight'), view = $('view').clientWidth, p = camera.position;
+  const kmh = hudSpeed(now);
+  const speed = kmh < 9999.5
+    ? [kmh < 10 && kmh > 0 ? kmh.toFixed(1) : String(Math.round(kmh)), 'km/h']
+    : [kmh / 3600 < 100 ? (kmh / 3600).toFixed(1) : String(Math.round(kmh / 3600)), 'km/s'];
+  // In the scale of the scene's heights (KM_SCALE units per km, times the vertical scale), as the walker's eyes and
+  // the KNMI tower are
+  const km = Math.max(altitudeOf(p) - groundUnder(p), 0) / (KM_SCALE * (globe ? globe.vscale : vscale()));
+  const height = km < 0.9995 ? [String(Math.round(km * 1000)), 'm'] : [km < 10 ? km.toFixed(2) : km < 100 ? km.toFixed(1) : String(Math.round(km)), 'km'];
+  // Left of the compass, its right end beside it; where there is no room there, under it (under the clock when
+  // that is there too)
+  const left = view / 2 - COMPASS.width / 2 - 14 - LED.width, fits = left >= (document.body.classList.contains('panel-hidden') ? 50 : 8);
+  const key = `${speed} ${height} ${top} ${view} ${fits} ${ledClock.under}`;
+  if (key === hudMotion.key) return;
+  hudMotion.key = key;
+  const ctx = ledCanvas(canvas, fits ? left : Math.max(8, (view - LED.width) / 2), fits ? top : top + COMPASS.height + 10 + (ledClock.under ? LED.height + 4 : 0));
+  const w = 14, t = 3.2, unit = (text) => { ctx.font = '600 10px system-ui, sans-serif'; return ctx.measureText(text).width; };
+  const total = ledWidth(speed[0], w, t) + 2 + unit(speed[1]) + 18 + ledWidth(height[0], w, t) + (height[1] ? 2 + unit(height[1]) : 0);
+  let x = LED.width - 8 - total; // against the compass
+  x = ledUnit(ctx, speed[1], ledText(ctx, speed[0], x, 7, w, 25, t) + 2) + 18;
+  x = ledText(ctx, height[0], x, 7, w, 25, t) + 2;
+  if (height[1]) ledUnit(ctx, height[1], x);
+}
+function updateCompass(now) {
+  const canvas = $('compass'), shown = minimapShown();
+  if (canvas.hidden === shown) canvas.hidden = $('ledClock').hidden = $('ledFlight').hidden = !shown;
+  if (!shown || now - compass.at < 50) return;
+  const bearing = viewBearing();
+  // Under the view controls; at the top of the view when they are folded away (what is left of them, a button in
+  // the top right corner, does not reach the compass then; the clock stays left of it)
+  const controls = $('viewControls').getBoundingClientRect(), viewBox = $('view').getBoundingClientRect();
+  const clear = controls.left > viewBox.left + viewBox.width / 2 + COMPASS.width / 2 + 8;
+  const top = clear ? 10 : Math.round(controls.bottom - viewBox.top) + 8;
+  updateLedClock(top, clear ? controls.left - viewBox.left - 8 : viewBox.width);
+  updateLedFlight(now, top);
+  const key = `${bearing.toFixed(1)} ${top}`;
+  if (key === compass.key) return;
+  compass.key = key;
+  compass.at = now;
+  const { width: W, height: H, span } = COMPASS, dpr = Math.min(window.devicePixelRatio || 1, 2);
+  if (canvas.width !== W * dpr) {
+    canvas.width = W * dpr;
+    canvas.height = H * dpr;
+    canvas.style.width = `${W}px`;
+    canvas.style.height = `${H}px`;
+  }
+  canvas.style.top = `${top}px`;
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'alphabetic';
+  const perDeg = W / span, names = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+  for (let d = Math.ceil((bearing - span / 2) / 5) * 5; d <= bearing + span / 2; d += 5) {
+    const x = W / 2 + (d - bearing) * perDeg, a = ((d % 360) + 360) % 360;
+    const fade = Math.min(1, (1 - Math.abs(d - bearing) / (span / 2)) * 4); // out towards the ends
+    const main = a % 90 === 0, named = a % 45 === 0, numbered = a % 30 === 0;
+    ctx.globalAlpha = fade;
+    ctx.fillStyle = a === 0 ? '#ff8c1a' : main ? '#f2f6fa' : '#b8c8da';
+    ctx.fillRect(x - (main ? 1 : 0.5), 0, main ? 2 : 1, named ? 8 : numbered ? 6 : 4);
+    if (named) {
+      ctx.font = `${main ? '600 15px' : '12px'} system-ui, sans-serif`;
+      ctx.fillText(names[a / 45], x, 23);
+    } else if (numbered) {
+      ctx.font = '10px system-ui, sans-serif';
+      ctx.fillText(String(a), x, 21);
+    }
+  }
+  // What you look at: a mark in the middle, and the degrees under it
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = '#ffe082';
+  ctx.beginPath();
+  ctx.moveTo(W / 2, 9);
+  ctx.lineTo(W / 2 - 4, 1);
+  ctx.lineTo(W / 2 + 4, 1);
+  ctx.fill();
+  ctx.font = '600 11px system-ui, sans-serif';
+  ctx.fillText(`${String(Math.round(bearing) % 360).padStart(3, '0')}°`, W / 2, H - 3);
 }
 
 function minimapBase() {
@@ -2240,9 +2599,13 @@ function minimapBase() {
 }
 
 function updateMinimap(now) {
-  const canvas = $('minimap'), shown = minimapShown();
-  if (canvas.hidden === shown) canvas.hidden = !shown;
+  const canvas = $('minimap'), box = $('minimapBox'), shown = minimapShown();
+  if (box.hidden === shown) box.hidden = !shown;
   if (!shown || now - minimap.at < 80) return; // about twelve times a second is plenty
+  // Just above the key help where there is room beside the time line; above the time line where that reaches under it
+  const beside = $('loadBlocks').getBoundingClientRect().left - $('view').getBoundingClientRect().left > 12 + (minimap.W || MINIMAP_WIDTH) + 10;
+  const bottom = beside ? '34px' : '112px';
+  if (box.style.bottom !== bottom) box.style.bottom = bottom;
   // Where you are and which way you look, over the map
   const [x, y] = flatXY(camera.position);
   const ahead = (v) => {
@@ -2449,7 +2812,8 @@ function updateFps(now) {
   if (el.hidden || now - s.since < 500) return;
   if (s.frames) {
     const fps = (s.frames * 1000) / (now - s.since);
-    el.innerHTML = `<b>${fps.toFixed(0).padStart(3)}</b> fps · worst <span class="${s.worst > 50 ? 'slow' : ''}">${s.worst.toFixed(0).padStart(3)} ms</span> · cpu ${(s.js / s.frames).toFixed(1).padStart(4)} ms`;
+    el.innerHTML = `<b>${fps.toFixed(0).padStart(3)}</b> fps · worst <span class="${s.worst > 50 ? 'slow' : ''}">${s.worst.toFixed(0).padStart(3)} ms</span> · cpu ${(s.js / s.frames).toFixed(1).padStart(4)} ms` +
+      (smooth.shown < 1 ? ` · volume ${Math.round(smooth.shown * 100)}%` : '');
     s.shownIdle = false;
   } else if (!s.shownIdle && now - s.last > 1000) {
     el.innerHTML = '<b>idle</b> · drawn when something changes';
@@ -2472,16 +2836,21 @@ renderer.setAnimationLoop((now) => {
   if (!flight.active && !walk.active) keepAboveGround();
   updateFlightInfo(now);
   updateMinimap(now);
+  updateCompass(now);
   syncMoveMode();
   streamlines.update(dt);
   const skyMoving = advanceSkyClock(now);
   const flying = flight.active && (flyKeys.size > 0 || flightMoving());
   if (cameraMoved || touring || flying || walking) movingFrame(now);
   else stillFrame();
-  if (!(cameraMoved || touring || flying || walking || skyMoving || streamlines.object.visible || pickPending || renderFrames > 0)) return;
+  if (!(cameraMoved || touring || flying || walking || skyMoving || streamlines.object.visible || pickPending || renderFrames > 0)) {
+    smoothIdle();
+    return;
+  }
   if (renderFrames > 0) renderFrames--;
   if (globe) fitClipPlanes();
   else fitFlatNear();
+  sizeLabels();
   updateRealLight(); // before the haze and the sky, which take their colours from it
   updateHaze(); // before the sky, which is seen through it
   updateSkyObjects();
@@ -2491,7 +2860,7 @@ renderer.setAnimationLoop((now) => {
     pickPending = false;
     pick();
   }
-  renderer.render(scene, camera);
+  drawView(now);
   keepShaderPrograms();
   updatePlayhead();
   countFrame(frameStart, performance.now(), wasDrawing);
@@ -3189,6 +3558,18 @@ function setViewControlsCollapsed(collapsed) {
   $('vcExpand').hidden = !collapsed;
   try { localStorage.setItem('viewControlsCollapsed', collapsed ? '1' : '0'); } catch { /* not remembered */ }
 }
+// The view bar is a grid across the view: as many columns as fit (VC_CELL px each at least), and when that takes
+// more than one row, as few columns as fill those rows evenly (11 items where 9 fit: 6 and 5, not 9 and 2)
+const VC_CELL = 265, VC_GAP = 18; // a cell as wide as the time needs: its name, ‹ ›, and the date and time in full
+function layoutViewBar() {
+  const box = document.querySelector('.vc-items');
+  const items = [...box.children].filter((el) => el.tagName === 'LABEL' && !el.hidden).length;
+  if (!items || !box.clientWidth) return;
+  const fit = Math.max(1, Math.min(items, Math.floor((box.clientWidth + VC_GAP) / (VC_CELL + VC_GAP))));
+  box.style.setProperty('--vc-cols', Math.ceil(items / Math.ceil(items / fit)));
+}
+new ResizeObserver(layoutViewBar).observe(document.querySelector('.vc-items'));
+new MutationObserver(layoutViewBar).observe(document.querySelector('.vc-items'), { attributes: true, attributeFilter: ['hidden'], subtree: true });
 $('vcCollapse').addEventListener('click', () => setViewControlsCollapsed(true));
 $('vcExpand').addEventListener('click', () => setViewControlsCollapsed(false));
 try { if (localStorage.getItem('viewControlsCollapsed') === '1') setViewControlsCollapsed(true); } catch { /* default: shown */ }
@@ -5552,7 +5933,7 @@ async function applyPreset(p) {
   if (p.levelsPerRequest != null) $('levelsPerRequest').value = p.levelsPerRequest;
   $('serverResolution').value = p.resolution ? p.resolution.join('x') : ''; // presets without it use the server's grid
   if (p.gridCells != null) $('gridOn').checked = p.gridCells; // drawn when the data is shown
-  $('minimapOn').checked = p.minimap ?? false; // the minimap while walking or flying: presets without it hide it
+  $('minimapOn').checked = p.minimap ?? false; // the minimap and the compass: presets without it hide them
   minimap.key = '';
   $('boxOn').checked = p.box ?? true; // the box around the data: presets without it show it
   boxGroup.visible = $('boxOn').checked;
@@ -5572,6 +5953,7 @@ async function applyPreset(p) {
   $('vcPrefetch').value = String(p.prefetch ?? 2); // times loaded ahead while animating
   $('bgLoad').checked = p.bgLoad ?? false; // the other times in the background: presets without it switch it off
   $('realLightOn').checked = p.realLight ?? false; // the light as it really is at the time: presets without it switch it off
+  if (p.smooth) $('smoothOn').checked = true; // the volumes with fewer pixels when frames take long; presets never switch it off
   if (p.levels === 'all') {
     $('levelFrom').value = $('levelFrom').min || 1;
     $('levelTo').value = $('levelTo').max || 90;
@@ -5584,11 +5966,15 @@ async function applyPreset(p) {
   fitCamera(p.view); // a preset starts with its own view (or the default one)
   if (p.tour) {
     $('vcTour').checked = true;
-    tour.slow = p.tour === 'slow'; // tour: true, 'slow' for Fly around slow, or 'plane' for Fly around as a plane
-    startTour(p.tour === 'plane');
+    // tour: true, 'slow' for Fly around slow, 'plane' or 'plane-slow' for Fly around as a plane, 'still' for View
+    // from space
+    tour.slow = p.tour === 'slow' || p.tour === 'plane-slow';
+    tour.still = p.tour === 'still';
+    startTour(p.tour === 'plane' || p.tour === 'plane-slow');
   }
   if (p.walkHeight != null) $('vcWalkHeight').value = String(p.walkHeight);
   if (p.walk) startWalk();
+  if (p.play && !anim.playing) startAnimation();
 }
 
 // The look of a preset (or CLOUD_STYLE): how the values are drawn, their colours, threshold and vertical scale.
@@ -5942,6 +6328,18 @@ $('mapBrightness').addEventListener('input', () => {
 $('gridOn').addEventListener('change', buildGridCells);
 $('skyOn').addEventListener('change', () => (skyGroup.visible = celestialGroup.visible = $('skyOn').checked));
 $('sunOn').addEventListener('change', updateSun);
+// The × in the corner of the minimap: the same as unticking Minimap and HUD
+$('minimapClose').addEventListener('click', () => {
+  $('minimapOn').checked = false;
+  requestRender();
+});
+// Smooth: remembered in this browser (how fast the graphics card is does not change with the preset)
+try { if (localStorage.getItem('smooth') === '1') $('smoothOn').checked = true; } catch { /* default: off */ }
+$('smoothOn').addEventListener('change', () => {
+  try { localStorage.setItem('smooth', $('smoothOn').checked ? '1' : '0'); } catch { /* not remembered */ }
+  Object.assign(smooth, { scale: 1, last: 0, ms: 0, frames: 0, calm: 0 });
+  requestRender();
+});
 // Realistic light needs the sun, and shows in the sky: both come on with it
 $('realLightOn').addEventListener('change', () => {
   if ($('realLightOn').checked) {
@@ -6003,7 +6401,7 @@ try { localStorage.removeItem('bgLoad'); } catch { /* nothing stored */ }
 
 // Move (view bar): orbiting with the mouse, flying with the keys, walking or flying around, one at a time. The keys
 // and the mouse still change it by themselves (a flight key flies, the mouse orbits again), and it follows.
-const moveMode = () => (walk.active ? 'walk' : tour.active ? (tour.plane ? 'tour-plane' : tour.slow ? 'tour-slow' : 'tour') : flight.active ? 'fly' : look.active ? 'look' : 'orbit');
+const moveMode = () => (walk.active ? 'walk' : tour.active ? (tour.plane ? (tour.slow ? 'tour-plane-slow' : 'tour-plane') : tour.still ? 'tour-still' : tour.slow ? 'tour-slow' : 'tour') : flight.active ? 'fly' : look.active ? 'look' : 'orbit');
 let hintMode = '';
 function syncMoveMode() {
   const sel = $('vcMode'), mode = moveMode();
@@ -6017,10 +6415,18 @@ $('vcMode').addEventListener('change', () => {
   const mode = $('vcMode').value;
   $('vcMode').blur(); // the keys work right away (a focused field would take them)
   if (mode === 'walk') startWalk(); // ends flying around and flying itself
-  else if (mode === 'tour-plane') startTour(true);
-  else if (mode === 'tour' || mode === 'tour-slow') {
+  else if (mode === 'tour-plane' || mode === 'tour-plane-slow') {
+    tour.slow = mode === 'tour-plane-slow';
+    tour.still = false;
+    if (!tour.plane) startTour(true); // already flying as a plane: only the pace changes
+  }
+  else if (mode === 'tour' || mode === 'tour-slow' || mode === 'tour-still') {
     tour.slow = mode === 'tour-slow';
-    if (!tour.active || tour.plane) startTour(); // ends walking and flying; already flying around: only the pace changes
+    tour.still = mode === 'tour-still';
+    // Ends walking and flying. Already flying around: only the pace changes; to the view from space: from the start,
+    // so the camera goes to where all of the data is in view again
+    if (!tour.active || tour.plane || tour.still) startTour();
+    requestRender();
   }
   else {
     if (mode !== 'fly') mouseMode = mode; // 'orbit' or 'look': what the mouse does from now on, also after flying or walking
