@@ -3,21 +3,34 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import * as topojson from 'topojson-client';
 import { VECTOR_LAYER, drawVectorMap, landPolygons, gridProjection } from './vectormap.js';
 import { fetchJSON, parseTemporalValues, parseCubeUrl, toIso, loadCube, MAX_POINTS_PER_LEVEL } from './edr.js';
-import { frameStoreUsage, clearFrames, evictFrames } from './framestore.js';
+import { frameStoreUsage, clearFrames, evictFrames, storeLimit } from './framestore.js';
 import { marchingCubes } from './isosurface.js';
 import { COLORMAP_NAMES, makeColormapTexture, drawColorbar, hexToRgb } from './colormaps.js';
-import { resampleVolume, createVolumeMaterial, createVolumeTexture, updateVolumeCamera } from './volume.js';
-import { nativeCubeCrs, bboxToRot, bboxToGeo } from './rotpole.js';
+import { resampleVolume, createVolumeMaterial, createVolumeTexture, createWindTexture, updateVolumeCamera, SUN_TINT_GLSL, sunTint } from './volume.js';
+import { nativeCubeCrs, bboxToRot, bboxToGeo } from './gridcrs.js';
 import { Streamlines } from './streamlines.js';
+import { KNMI_BUILDINGS } from './knmibuildings.js';
+import { cloudFromHumidity } from './clouds.js';
 import { sunPosition, moonPosition, skyEcef, enuFrame, dot, ecefOf } from './sun.js';
 import { STARS, STAR_NAMES } from './stars.js';
 import { makeGlobe, EARTH_RADIUS } from './globe.js';
+
+// three.js' exponential fog fades with the square of the distance; air does so with the distance itself
+// (Beer–Lambert), which is what a visibility is defined by. Used for the visibility while walking (see updateHaze).
+// And the fog's distance per pixel (1 / gl_FragCoord.w is the view depth with a perspective camera) instead of
+// from the corners of the triangles: the map under the data and the earth around it are two triangles of thousands
+// of km each, and between such corners the distance to the ground at your feet comes out thousands of km wrong.
+THREE.ShaderChunk.fog_fragment = THREE.ShaderChunk.fog_fragment
+  .replace('fogDensity * fogDensity * vFogDepth * vFogDepth', 'fogDensity * vFogDepth')
+  .replaceAll('vFogDepth', '( 1.0 / gl_FragCoord.w )');
 
 // No instance or time: runs expire on the server, so startup takes the latest run and its first time
 const DEFAULT_COLLECTION = 'https://geoservices.knmi.nl/edr/collections/uwcw-ha-det-dini-5p5km.ml';
 const DEFAULT_URL = `${DEFAULT_COLLECTION}/cube?bbox=3,50.7,7.3,53.6&z=1/90&parameter-name=wind_speed_ml`;
 const WMS_URL = 'https://geoservices.knmi.nl/wms?DATASET=baselayers&';
-const BORDERS_URL = 'https://cdn.jsdelivr.net/npm/world-atlas@2.0.2/countries-10m.json';
+// Natural Earth 1:50M countries (world-atlas 2.0.2), in the repository (public/data, 756 kB, 230 kB gzipped), so no
+// remote service is asked for it; the 1:10M file would be 3.7 MB. Absolute, as the vector worker fetches it too.
+const BORDERS_URL = new URL('data/countries-50m.json', document.baseURI).href;
 
 // Derived parameter: wind speed with the wind direction, for streamlines. Offered when a collection has both
 // wind_speed… and wind_from_direction… or wind_direction… (any separator, same suffix); the direction is where
@@ -34,14 +47,59 @@ function windPairOf(collection) {
   return null;
 }
 
+// Derived parameter: cloud fraction (%) from the air temperature and the dew point (see clouds.js). Offered when a
+// collection has both air_temperature… and dew_point_temperature… (any separator, same suffix). The cube worker
+// adds the relative humidity; the cloud fraction follows from it for the critical relative humidity in the view bar
+// (Clouds from RH), see ensureCloud.
+const CLOUD_OPTION = '__cloud__';
+// The same clouds, moving with the wind between two times of an animation instead of fading from the one into the
+// other (see windVolume): for collections that also have the wind speed and direction
+const CLOUD_WIND_OPTION = '__cloud_wind__';
+const isCloudOption = (v) => v === CLOUD_OPTION || v === CLOUD_WIND_OPTION;
+const CLOUD_PARAM = 'cloud_fraction_derived'; // the derived fields in grid.data
+const CLOUD_RH_PARAM = 'relative_humidity_derived';
+// Base map choice without a map: the ground in one colour (see buildGround), e.g. for walking, where a map of the
+// whole area is one blurred pixel at your feet
+const PLAIN_LAYER = 'plain:ground';
+const PLAIN_GROUND = 0x6f7d52; // grass and soil
+
+// The look of the derived clouds (as preset fields, see applyStyle): applied by the cloud presets, and when the
+// parameter is switched to Clouds by hand (see styleForSelection)
+const CLOUD_STYLE = {
+  renderMode: 'volume',
+  volStyle: '0', // fill above
+  volColor: 'cmap', // the colour-bar range, the same for every time
+  colormap: 'greys',
+  range: [0, 100],
+  cloudRh: 50,
+  threshold: 80.5,
+  density: 1.6,
+  vscale: 2,
+};
+function cloudPairOf(collection) {
+  const ids = Object.keys(collection?.parameter_names || {});
+  for (const t of ids) {
+    const m = /^air[-_]temperature(.*)$/i.exec(t);
+    if (!m) continue;
+    const td = ids.find((id) => new RegExp(`^dew[-_]?point[-_]temperature${m[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i').test(id));
+    if (td) return { t, td };
+  }
+  return null;
+}
+
 // Vertical coordinate of a collection: from its VERTCRS when the server gives one, otherwise (adaguc gives
 // 'customvrs') from the names: …pl → pressure levels (hPa), …hagl/…height → height above ground (m), otherwise model
 // levels (1 = top). Level values are ordered top first, as the scene expects (k = 0 is the highest level).
+// km: what one unit of a height level is in km (0.001 for metres).
 const VERTICAL_KINDS = {
   level: { label: 'model levels', unit: '', text: (v) => `L${v}` },
   pressure: { label: 'pressure levels', unit: 'hPa', text: (v) => `${v} hPa` },
-  height: { label: 'heights', unit: 'm', text: (v) => `${v} m` },
+  height: { label: 'heights', unit: 'm', text: (v) => `${v} m`, km: 0.001 },
 };
+// Heights given in km, like the 0.125, 0.375, … km of a 3D radar composite
+const HEIGHTS_IN_KM = { label: 'heights', unit: 'km', text: (v) => `${v} km`, km: 1 };
+// The unit and the label of the levels of a loaded grid
+const verticalInfo = (g) => (g.vkind === 'height' && g.vkm === 1 ? HEIGHTS_IN_KM : VERTICAL_KINDS[g.vkind]);
 function verticalKindOf(collection) {
   // A real vertical CRS (e.g. VERTCRS["Atmospheric pressure",…,UNIT["hPa",100]]) says it directly
   const vrs = String(collection?.extent?.vertical?.vrs || '').toLowerCase();
@@ -55,28 +113,78 @@ function verticalKindOf(collection) {
   return 'level';
 }
 function verticalOf(collection) {
-  const kind = verticalKindOf(collection);
+  let kind = verticalKindOf(collection), info = VERTICAL_KINDS[kind];
   const values = [...new Set((collection?.extent?.vertical?.values || []).map(Number).filter(Number.isFinite))];
+  // Nothing in the names, and levels that are not whole numbers, between 0 and 100: heights in km. Model levels and
+  // pressure levels are whole numbers; levels that all stay below 1.5 are more likely sigma levels (1 = the ground).
+  const highest = Math.max(...values);
+  if (kind === 'level' && values.length > 1 && values.some((v) => !Number.isInteger(v)) && Math.min(...values) >= 0 && highest > 1.5 && highest <= 100) {
+    kind = 'height';
+    info = HEIGHTS_IN_KM;
+  }
   values.sort((a, b) => (kind === 'height' ? b - a : a - b)); // top first: low pressure / high above ground
-  return { kind, values, ...VERTICAL_KINDS[kind] };
+  return { kind, values, ...info };
 }
 
 // Pressure on model levels, named air_pressure_ml or air-pressure-ml depending on the server.
 const pressureParamOf = (collection) =>
   Object.keys(collection?.parameter_names || {}).find((id) => /^air[-_]pressure[-_]ml$/.test(id)) || 'air_pressure_ml';
 
+// The clouds from space (see the presets of that name) for a collection of the DINI sounding data: the clouds
+// moving with the wind, on the globe, seen from high above the south of the domain
+const cloudsFromSpace = (where, collectionUrl, more = {}) => ({
+  name: `Clouds from space – DINI sounding, ${where}`,
+  description: 'The clouds moving with the wind, on the globe, seen from high above the south of the domain: cloud fraction from temperature and dew point, filled above 80.5% in greys, vertical scale ×1, 150 km visibility, with the sun, moon and star names and the minimap; orbiting with the mouse',
+  collectionUrl,
+  crs: 'native',
+  bbox: 'full',
+  stride: '2', // asked from the server as resolution-x/-y: 338×282 of the 676×564 cells
+  levelStep: 2,
+  levelsPerRequest: 90, // all four parameters, all 44 levels in one request
+  parameter: CLOUD_WIND_OPTION,
+  levels: [4, 90],
+  ...CLOUD_STYLE,
+  vscale: 1,
+  walkHeight: 5, // m, when you go walking
+  visibility: 150, // km
+  box: false,
+  minimap: true,
+  baseLayer: VECTOR_LAYER, // land and sea from Natural Earth vectors
+  sky: true,
+  earth: true,
+  globe: true,
+  sun: true, // the sun and moon at the shown time
+  starNames: true,
+  tween: -1, // continuous: on the GPU while only the volume is shown
+  frameTime: 4000, // 4 s per time of the animation
+  tour: false,
+  view: { azimuth: 190, elevation: 42, distance: 1 }, // from the south, high above Spain
+  ...more,
+});
+// The DINI model levels from the adaguc-server behind the KNMI geoweb gateway
+const GATEWAY_DINI_COLLECTION = 'https://geoweb-adaguc-tyk-gateway.geoweb.knmi.cloud/edr/collections/uwcw-ha-det-dini-5p5km.ml';
 // One-click views. collectionUrl: switch to this collection first (latest instance);
 // crs: 'native' = the model's own grid (when the collection offers it), otherwise EPSG:4326;
 // bbox: 'full' = model domain extent, or [W, S, E, N]; levels: 'all' or [from, to];
 // stride: horizontal step ('auto' or 1–8); levelStep: vertical step (every n-th level, 1–8); gridCells: draw the grid cells;
 // sky / earth: sky with horizon and stars, earth surface around the data;
 // threshold sets the first isosurface value (also the volume's fill threshold); density: volume density (0.05–20);
+// quality: the volume's ray-marching steps (64–768, default 320);
 // resolution: [x, y] points the server resamples to (EDR resolution-x/-y), for servers with a size limit;
-// levelsPerRequest: the most levels per cube request (they are spread evenly over the requests).
+// levelsPerRequest: the most levels per cube request (they are spread evenly over the requests);
+// parameter: a parameter id, or a derived one (WIND_OPTION, CLOUD_OPTION); colormap: one of COLORMAP_NAMES (default
+// turbo); volColor: the volume colour ('fit', 'cmap' or 'iso', default fit); cloudRh: the critical relative humidity
+// (%) of the derived clouds; range: [min, max] of the colour bar instead of the auto range (presets without it use
+// the auto range); walk: start walking (see startWalk) once the data is shown; frameTime: the animation's time per
+// frame in ms (one of the view's choices: 250, 500, 1000, 2000, 4000, 8000); walkHeight: the walker's eyes in m (one of the
+// Height choices); visibility: the visibility in km (one of the choices of Visibility; presets without it switch it off); box: false hides the box around
+// the data; minimap: true shows the minimap while walking or flying; featured: listed on top, the others under
+// "More presets"; realLight: true lights the scene as it really is at the time (with sun: true); prefetch: the times loaded ahead while animating (1–3, default 2); bgLoad: true loads the other
+// times in the background while not animating (presets without it switch that off).
 const PRESETS = [
   {
     name: 'Jet stream – DINI (uwcw-ha-det-dini-5p5km, geoservices)',
-    description: 'KNMI UWCW HARMONIE DINI 5.5 km from geoservices.knmi.nl, on its native rotated pole grid: wind speed on the full domain, every 4th model level from level 4, 4×4 averaged, volume filled above 50 kt, vertical scale ×10',
+    description: 'KNMI UWCW HARMONIE DINI 5.5 km from geoservices.knmi.nl, on its native rotated pole grid: wind speed on the full domain, every 4th model level from level 4, 4×4 averaged, volume filled above 50 kt, vertical scale ×5',
     collectionUrl: DEFAULT_COLLECTION,
     crs: 'native', // the model's rotated pole grid, without resampling to lon/lat
     bbox: 'full',
@@ -89,18 +197,18 @@ const PRESETS = [
     volStyle: '0', // 0 = fill above, 1 = fill below, 2 = band
     threshold: 50,
     density: 2.2,
-    vscale: 10,
+    vscale: 5,
     sky: true,
     earth: true,
     globe: false,
     sun: false,
     starNames: false,
     tour: false,
-    baseLayer: 'knmi_animated_gif_background_europe_elevation_1km_combined',
+    baseLayer: VECTOR_LAYER,
   },
   {
     name: 'Jet stream core on the globe – DINI (geoservices)',
-    description: 'As the DINI preset, on the globe at night: only the core of the jet stream (volume filled above 93.5 kt, coloured over the filled range), with the sun, moon and stars at the shown time and the star names, vertical scale ×4.9',
+    description: 'As the DINI preset, on the globe at night: only the core of the jet stream (volume filled above 93.5 kt, coloured over the filled range), with the sun, moon and stars at the shown time and the star names, vertical scale ×5',
     collectionUrl: DEFAULT_COLLECTION,
     crs: 'native',
     bbox: 'full',
@@ -113,14 +221,14 @@ const PRESETS = [
     volStyle: '0',
     threshold: 93.5,
     density: 0.83,
-    vscale: 4.9,
+    vscale: 5,
     sky: true,
     earth: true,
     globe: true,
     sun: true,
     starNames: true,
     tween: -1, // continuous: on the GPU while only the volume is shown
-    baseLayer: 'knmi_animated_gif_background_europe_elevation_1km_combined',
+    baseLayer: VECTOR_LAYER,
     view: { azimuth: 150, elevation: 30, distance: 0.95 }, // from the south-east, above the Mediterranean
   },
   {
@@ -139,7 +247,7 @@ const PRESETS = [
     volStyle: '0',
     threshold: 33,
     density: 0.8,
-    vscale: 3.5,
+    vscale: 4,
     sky: true,
     earth: true,
     globe: true,
@@ -172,24 +280,48 @@ const PRESETS = [
     sun: false,
     starNames: false,
     tour: false,
-    baseLayer: 'knmi_animated_gif_background_europe_elevation_1km_combined',
+    baseLayer: VECTOR_LAYER,
   },
-  // For the time being: local adaguc-servers with resolution-x/-y on the native grid, one run from the source tree
-  // and one in Docker. Only offered when the viewer itself runs on this machine.
-  ...(['localhost', '127.0.0.1', 'plieger-precision-5680'].includes(location.hostname) ? [
-    ['local adaguc-server', 'the adaguc-server on localhost:8080', 'http://localhost:8080/edr'],
-    ['adaguc-server in Docker', 'the adaguc-server in Docker on plieger-precision-5680', 'https://plieger-precision-5680/edr'],
-  ].map(([name, server, endpoint]) => ({
-    name: `Jet stream – DINI sounding (${name})`,
-    description: `KNMI UWCW HARMONIE DINI 5.5 km from ${server}, on its native rotated pole grid: wind speed on the full domain, every 4th model level from level 4, every 4th cell chosen by the server, volume filled above 50 kt, vertical scale ×10`,
-    collectionUrl: `${endpoint}/collections/uwcw_ha43_dini_sounding`,
+  {
+    name: 'Jet stream – DINI sounding (KNMI geoweb gateway)',
+    featured: true,
+    prefetch: 3, // 3 times ahead while animating
+    bgLoad: true, // and the other times in the background while not
+    description: 'KNMI UWCW HARMONIE DINI 5.5 km from the adaguc-server behind the KNMI geoweb gateway, on its native rotated pole grid: wind speed on the full domain, every 4th model level from level 4, every 4th cell chosen by the server, volume filled above 50 kt, vertical scale ×5',
+    collectionUrl: GATEWAY_DINI_COLLECTION,
     crs: 'native',
     bbox: 'full',
     stride: '4', // asked from the server as resolution-x/-y: 169×141 of the 676×564 cells
     levelStep: 4,
-    // All levels in one request. With ADAGUC_NETCDF_CHUNK_CACHE_MB set, the server decompresses the variable once for
-    // the whole request, so one request is as fast as four (650 against 710 ms) for a quarter of its work. Without
-    // that setting every level costs 0.25 s and four requests would be faster.
+    // All 22 levels in one request: 1.2–2.2 s on the gateway; 2 to 11 requests take 2.3–4.6 s
+    levelsPerRequest: 90,
+    parameter: 'wind_speed_ml',
+    levels: [4, 90],
+    renderMode: 'volume',
+    volStyle: '0',
+    threshold: 50,
+    density: 2.2,
+    vscale: 5,
+    sky: true,
+    earth: true,
+    globe: false,
+    sun: false,
+    starNames: false,
+    tour: false,
+    baseLayer: VECTOR_LAYER,
+  },
+  // For the time being: an adaguc-server in Docker with resolution-x/-y on the native grid. Only offered when the
+  // viewer itself runs on this machine.
+  ...(['localhost', '127.0.0.1', 'plieger-precision-5680'].includes(location.hostname) ? [{
+    name: 'Jet stream – DINI sounding, Zarr on disk (adaguc-server in Docker)',
+    description: 'As the DINI sounding preset, from the same model output stored as Zarr on disk (one store per run and time step), read by the Zarr reader of the adaguc-server in Docker on plieger-precision-5680: wind speed on the full domain, every 4th model level from level 4, every 4th cell chosen by the server, volume filled above 50 kt, vertical scale ×6',
+    collectionUrl: 'https://plieger-precision-5680/edr/collections/uwcw_ha43_dini_sounding_zarr_disk',
+    crs: 'native',
+    bbox: 'full',
+    stride: '4', // asked from the server as resolution-x/-y: 169×141 of the 676×564 cells
+    levelStep: 4,
+    // All 22 levels in one request: 0.25 s with ADAGUC_CHUNK_CACHE_MB=128. The stores are chunked per column of all
+    // levels; the server keeps the decoded chunks during a request, so more requests only repeat that work.
     levelsPerRequest: 90,
     parameter: 'wind-speed-ml',
     levels: [4, 90],
@@ -197,15 +329,103 @@ const PRESETS = [
     volStyle: '0',
     threshold: 50,
     density: 2.2,
-    vscale: 10,
+    vscale: 6,
     sky: true,
     earth: true,
     globe: false,
     sun: false,
     starNames: false,
     tour: false,
-    baseLayer: 'knmi_animated_gif_background_europe_elevation_1km_combined',
-  })) : []),
+    baseLayer: VECTOR_LAYER,
+  }, {
+    name: 'Clouds – DINI sounding, Zarr on disk (adaguc-server in Docker)',
+    description: 'The Zarr stores on disk of the Zarr on disk preset: cloud fraction derived from air temperature and dew point (clouds from 50% relative humidity) on the full domain, every 2nd model level from level 4, every 2nd cell chosen by the server, volume filled above 80.5% in greys over 0–100%, vertical scale ×1, continuous in-between frames, with the sun, moon and star names, walking from De Bilt with 150 km visibility',
+    collectionUrl: 'https://plieger-precision-5680/edr/collections/uwcw_ha43_dini_sounding_zarr_disk',
+    crs: 'native',
+    bbox: 'full',
+    stride: '2', // asked from the server as resolution-x/-y: 338×282 of the 676×564 cells
+    levelStep: 2,
+    levelsPerRequest: 90, // both parameters, all 44 levels in one request
+    parameter: CLOUD_OPTION,
+    levels: [4, 90],
+    ...CLOUD_STYLE,
+    vscale: 1, // walking: heights as little stretched as the scene allows
+    walk: true, // starts walking
+    walkHeight: 5, // m: also after another height was chosen
+    realLight: true, // the sky, the clouds and the ground in the light of the time
+    visibility: 150, // km
+    box: false, // no box around the data: from the ground its edges are lines across the sky
+    minimap: true,
+    baseLayer: VECTOR_LAYER, // land and sea from Natural Earth vectors
+    sky: true,
+    earth: true,
+    globe: false,
+    sun: true, // the sun and moon at the shown time
+    starNames: true,
+    tween: -1, // continuous: on the GPU while only the volume is shown
+    frameTime: 4000, // 4 s per time of the animation
+    tour: false,
+  }, {
+    name: 'Clouds moving with the wind – DINI sounding, Zarr on disk (adaguc-server in Docker)',
+    description: 'As the clouds preset, with the wind speed and direction loaded too: between two times of the animation the clouds move with the wind from where they were to where they will be, instead of fading out there and in here (which makes them shrink and grow)',
+    collectionUrl: 'https://plieger-precision-5680/edr/collections/uwcw_ha43_dini_sounding_zarr_disk',
+    crs: 'native',
+    bbox: 'full',
+    stride: '2', // asked from the server as resolution-x/-y: 338×282 of the 676×564 cells
+    levelStep: 2,
+    levelsPerRequest: 90, // all four parameters, all 44 levels in one request
+    parameter: CLOUD_WIND_OPTION,
+    levels: [4, 90],
+    ...CLOUD_STYLE,
+    vscale: 1, // walking: heights as little stretched as the scene allows
+    walk: true, // starts walking
+    walkHeight: 5, // m: also after another height was chosen
+    realLight: true, // the sky, the clouds and the ground in the light of the time
+    visibility: 150, // km
+    box: false, // no box around the data: from the ground its edges are lines across the sky
+    minimap: true,
+    baseLayer: VECTOR_LAYER, // land and sea from Natural Earth vectors
+    sky: true,
+    earth: true,
+    globe: false,
+    sun: true, // the sun and moon at the shown time
+    starNames: true,
+    tween: -1, // continuous: on the GPU while only the volume is shown
+    frameTime: 4000, // 4 s per time of the animation
+    tour: false,
+  }, cloudsFromSpace('Zarr on disk (adaguc-server in Docker)', 'https://plieger-precision-5680/edr/collections/uwcw_ha43_dini_sounding_zarr_disk'), {
+    name: 'Rain in 3D – radar composite (adaguc-server in Docker)',
+    description: '3D radar composite of the Netherlands from the adaguc-server in Docker on plieger-precision-5680, on its native polar stereographic grid: reflectivity on 40 heights from 0.125 to 9.875 km, every 2nd cell (2 km), volume filled above 15 dBZ, vertical scale ×3, seven times of 5 minutes',
+    collectionUrl: 'https://plieger-precision-5680/edr/collections/radar3d_netcdf.radar3d',
+    crs: 'native', // the radar's own polar stereographic grid of 700×765 cells of 1 km, without resampling to lon/lat
+    bbox: 'full',
+    stride: '2', // asked from the server as resolution-x/-y: every 2nd cell, 350×383
+    levelStep: 1,
+    // Above 10 km there is hardly an echo. In 4 requests, as many as the server handles at once: 0.9 s for a time,
+    // against 1.2 s in one request (measured with the adaguc-server on localhost).
+    levels: [0.125, 9.875],
+    levelsPerRequest: 10,
+    parameter: '3d_composite',
+    renderMode: 'volume',
+    volStyle: '0',
+    threshold: 15,
+    density: 5,
+    quality: 500, // the showers are small in the area: fewer steps show as stripes
+    vscale: 3, // 7 km of showers 30 km across: more would turn them into columns
+    sky: true,
+    earth: true,
+    globe: false,
+    sun: false,
+    starNames: false,
+    tour: false,
+    baseLayer: VECTOR_LAYER,
+    view: { azimuth: 200, elevation: 28.5, distance: 0.7 }, // closer than the whole area: the rain is a small part of it
+  }] : []),
+  // The clouds from space from the KNMI geoweb gateway. Its fastest: 4 requests of 11 levels, 14–16 s for a time
+  // (91 MB of JSON), against 19 s in one request and 20 s in 8; 2 requests take 14–17 s. Also the fastest in a
+  // 20-minute test under constant load, after the gateway's autoscaling had added capacity (loads 25% faster after
+  // 5–10 min): 16 s in 4 requests, 17–19 s in 2, 20 s in 8 or 11, 23 s in one.
+  cloudsFromSpace('KNMI geoweb gateway', GATEWAY_DINI_COLLECTION, { levelsPerRequest: 11, featured: true, prefetch: 3, bgLoad: true }),
 ];
 const KM_SCALE = 5; // world units per km of altitude in pressure-altitude mode
 const MAX_ISO_LINES = 4;
@@ -222,6 +442,7 @@ const state = {
   borders: null, // [[ [lon, lat], ... ], ...]
   abort: null,
   volume: null, // { mesh, tex }
+  layers: [], // extra layers: other parameters drawn in the same view, see addLayer
   mapTex: {}, // slot ('ground', 'earth') → { url, promise, tex }: cached WMS base map textures
 };
 
@@ -230,6 +451,41 @@ const state = {
 const canvas = $('c');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+
+// Faster while moving (Appearance, off unless ticked): while the camera moves (walking, flying, orbiting, flying around) the view is
+// drawn with fewer pixels, as many as keep it at 30 frames a second or more, and sharp again when it stands still.
+// Drawing the volume costs per pixel, most of all from the ground, where every pixel of the sky looks along all of
+// the data. The scale goes down fast when frames take long, and up again slowly (so it does not swing).
+const fastMove = { scale: 1, last: 0, ms: 0, frames: 0, fast: 0, still: 0 };
+function setRenderScale(scale) {
+  if (scale === fastMove.scale) return;
+  fastMove.scale = scale;
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2) * scale);
+}
+// Standing still for a few turns of the drawing loop (not for some time: a slow frame can take longer than any
+// time to wait): sharp again
+function stillFrame() {
+  if (fastMove.scale === 1 || ++fastMove.still < 3) return;
+  Object.assign(fastMove, { last: 0, ms: 0, frames: 0, fast: 0, still: 0 });
+  setRenderScale(1);
+  requestRender();
+}
+function movingFrame(now) {
+  fastMove.still = 0;
+  if (!$('fastMoveOn').checked) { setRenderScale(1); return; }
+  if (fastMove.last) { fastMove.ms += now - fastMove.last; fastMove.frames++; }
+  fastMove.last = now;
+  if (fastMove.frames < (fastMove.ms > 400 ? 1 : 4)) return; // at once when a frame takes very long
+  const ms = fastMove.ms / fastMove.frames;
+  fastMove.ms = fastMove.frames = 0;
+  if (ms > 34) {
+    fastMove.fast = 0;
+    setRenderScale(Math.max(0.3, +(fastMove.scale * (ms > 70 ? 0.7 : 0.85)).toFixed(2)));
+  } else if (ms < 20 && fastMove.scale < 1 && ++fastMove.fast >= 8) { // half a second of quick frames
+    fastMove.fast = 0;
+    setRenderScale(Math.min(1, +(fastMove.scale / 0.92).toFixed(2)));
+  }
+}
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x0f1419);
 const camera = new THREE.PerspectiveCamera(45, 1, 1, 10000);
@@ -237,6 +493,7 @@ camera.up.set(0, 0, 1);
 camera.position.set(-150, -450, 300);
 const controls = new OrbitControls(camera, canvas);
 controls.enableDamping = true;
+controls.zoomToCursor = true; // the wheel zooms in on what is under the mouse, not on the orbit point
 
 const hemiLight = new THREE.HemisphereLight(0xdde8ff, 0x2a3440, 1.4);
 scene.add(hemiLight);
@@ -252,7 +509,15 @@ let skyDomeMaterial; // set below; the sun and the globe change it
   const dome = new THREE.Mesh(
     new THREE.SphereGeometry(1, 64, 32),
     (skyDomeMaterial = new THREE.ShaderMaterial({
-      uniforms: { sunDir: { value: new THREE.Vector3(0, 0, -1) }, daylight: { value: 0 }, space: { value: 0 } },
+      uniforms: {
+        sunDir: { value: new THREE.Vector3(0, 0, -1) }, daylight: { value: 0 }, space: { value: 0 },
+        // The haze of a visibility (see updateHaze): its density per km (0 = none), its top in km above the eyes
+        // and its colour as shown
+        hazeDensity: { value: 0 }, hazeTop: { value: 1.5 }, hazeColor: { value: new THREE.Vector3(1, 1, 1) },
+        hazeBelow: { value: 1000 }, // km of haze on a line of sight straight down: all of it, or the layer from above it
+        // On the globe the horizon lies lower the higher you are: the cosine and sine of that angle (the dip)
+        dip: { value: new THREE.Vector2(1, 0) },
+      },
       side: THREE.BackSide,
       depthWrite: false,
       depthTest: false,
@@ -265,11 +530,27 @@ let skyDomeMaterial; // set below; the sun and the globe change it
       fragmentShader: /* glsl */ `
         uniform vec3 sunDir; // towards the sun, z is up
         uniform float daylight; // 0 at night (or without the sun), 1 with the sun well above the horizon
-        uniform float space; // 0 near the ground, 1 far above the globe: black space
+        uniform float space; // 0 near the ground, 1 from 100 km above the globe: black space
+        uniform float hazeDensity, hazeTop, hazeBelow;
+        uniform vec3 hazeColor;
+        uniform vec2 dip;
         varying vec3 vDir;
         void main() {
           vec3 dir = normalize(vDir);
-          float h = dir.z; // sine of the elevation, z is up
+          // Sine of the elevation above the horizon, z is up: the horizon itself lies the dip below the horizontal
+          float h = dir.z * dip.x + sqrt(max(1.0 - dir.z * dir.z, 0.0)) * dip.y;
+          #ifdef REAL_LIGHT
+            // Realistic light: the sky by where the sun is. Night, twilight and day each have their colours overhead
+            // and at the horizon; the ground and the horizon line get dark with them.
+            vec3 sunTo = normalize(sunDir);
+            float s = sunTo.z; // sine of the sun's elevation
+            float fromNight = smoothstep(-0.30, -0.05, s), toDay = smoothstep(-0.05, 0.28, s);
+            vec3 zenith = mix(mix(vec3(0.008, 0.011, 0.024), vec3(0.07, 0.14, 0.38), fromNight), vec3(0.10, 0.24, 0.50), toDay);
+            vec3 skyHorizon = mix(mix(vec3(0.035, 0.045, 0.075), vec3(0.30, 0.42, 0.66), fromNight), vec3(0.50, 0.63, 0.78), toDay);
+            float lit = mix(mix(0.08, 0.30, fromNight), 1.0, toDay);
+            vec3 c = h >= 0.0 ? mix(skyHorizon, zenith, pow(h, 0.4)) : mix(vec3(0.30, 0.33, 0.36), vec3(0.12, 0.13, 0.14), pow(-h, 0.5)) * lit;
+            c += vec3(0.30, 0.36, 0.42) * exp(-abs(h) * 160.0) * 0.55 * lit; // the horizon line
+          #else
           // Night colours, and day colours mixed in with the daylight
           vec3 zenith = mix(vec3(0.012, 0.018, 0.040), vec3(0.10, 0.24, 0.50), daylight);
           vec3 skyHorizon = mix(vec3(0.150, 0.200, 0.270), vec3(0.50, 0.63, 0.78), daylight);
@@ -282,6 +563,38 @@ let skyDomeMaterial; // set below; the sun and the globe change it
           float low = 1.0 - smoothstep(0.0, 0.35, sunDir.z);
           float near = smoothstep(-0.25, 0.05, sunDir.z); // no glow with the sun far below the horizon
           c += near * (vec3(1.0, 0.85, 0.6) * pow(toSun, 24.0) * 0.6 + vec3(0.9, 0.45, 0.2) * low * pow(toSun, 4.0) * 0.35 * (1.0 - abs(h)));
+          #endif
+          // Haze: the sky through the way a line of sight has in the layer of haze, short straight up, long towards
+          // the horizon, where the sky is the haze itself (as the ground far away is)
+          float hazed = 0.0;
+          if (hazeDensity > 0.0) {
+            float way = h > 0.0 ? min(hazeTop / max(h, 0.0005), 1000.0) : min(hazeBelow / max(-h, 0.0005), 1000.0);
+            hazed = 1.0 - exp(-hazeDensity * way);
+            c = mix(c, hazeColor, hazed);
+          }
+          #ifdef REAL_LIGHT
+            // The twilight: with the sun near the horizon its light comes the long way through the air, which takes
+            // the blue out. Towards the sun the sky above the horizon is orange, deepest at the horizon itself, with
+            // pale yellow above it and the blue above that; the band is lower and narrower as the sun sinks, and gone
+            // when it is 18° down. It lights the haze too, so it comes after it (a little less through thick haze).
+            float tw = smoothstep(-0.33, -0.03, s) * (1.0 - smoothstep(0.03, 0.40, s)) * (1.0 - 0.6 * hazed * hazed);
+            float az = 0.5 + 0.5 * dot(normalize(dir.xy + vec2(1e-6, 0.0)), normalize(sunTo.xy + vec2(1e-6, 0.0))); // 1 towards the sun, 0 away
+            float towards = pow(az, mix(3.5, 1.3, smoothstep(-0.3, 0.02, s)));
+            float reach = mix(0.35, 1.0, smoothstep(-0.3, 0.0, s));
+            float up = max(h, 0.0), above = smoothstep(-0.015, 0.0, h);
+            vec3 g = mix(c, vec3(0.90, 0.80, 0.66), tw * (0.2 + 0.8 * towards) * exp(-up / (0.17 * reach)) * 0.7);
+            g = mix(g, vec3(1.00, 0.62, 0.22), tw * towards * exp(-up / (0.075 * reach)) * 0.9);
+            g = mix(g, vec3(0.98, 0.42, 0.10), tw * towards * towards * exp(-up / (0.035 * reach)) * 0.8);
+            // Opposite the sun: the pink band above the horizon, over the blue-grey shadow of the Earth
+            float away = (1.0 - az) * (1.0 - az) * tw;
+            g = mix(g, vec3(0.62, 0.47, 0.55), away * exp(-abs(up - 0.11) / 0.06) * 0.4);
+            g = mix(g, vec3(0.20, 0.24, 0.36), away * exp(-up / 0.04) * 0.45);
+            c = mix(c, g, above);
+            // The glow around the sun itself: white-yellow when it is high, orange when it is low
+            float toSun = max(dot(dir, sunTo), 0.0);
+            vec3 glow = mix(vec3(1.0, 0.55, 0.25), vec3(1.0, 0.92, 0.75), smoothstep(0.0, 0.3, s));
+            c += smoothstep(-0.12, 0.02, s) * glow * (pow(toSun, 64.0) * 0.5 + pow(toSun, 8.0) * 0.12 * (1.0 - abs(h)));
+          #endif
           gl_FragColor = vec4(mix(c, vec3(0.0), space), 1.0);
         }`,
     })),
@@ -330,7 +643,10 @@ const DEFAULT_LIGHT = new THREE.Vector3(-1, -1.5, 3);
 // day they fade out. Size and brightness follow the magnitude, the colour the star's temperature.
 const celestialGroup = new THREE.Group();
 celestialGroup.visible = false;
-const starUniforms = { up: { value: new THREE.Vector3(0, 0, 1) }, space: { value: 0 }, fade: { value: 1 }, pixelRatio: { value: 1 } };
+const starUniforms = {
+  up: { value: new THREE.Vector3(0, 0, 1) }, space: { value: 0 }, fade: { value: 1 }, pixelRatio: { value: 1 },
+  hazeDensity: { value: 0 }, hazeTop: { value: 1.5 }, // the haze of a visibility, as for the sky
+};
 const starNameLabels = [];
 
 // A small text sprite on the sky: constant angular size, as everything in the camera-centred groups
@@ -385,13 +701,15 @@ function makeSkyLabel(text) {
       attribute float size;
       attribute vec3 colour;
       uniform vec3 up;
-      uniform float space, fade, pixelRatio;
+      uniform float space, fade, pixelRatio, hazeDensity, hazeTop;
       varying vec3 vColour;
       varying float vAlpha;
       void main() {
-        // Above the local horizon, or anywhere far out in space; fading out by day
-        float above = max(space, smoothstep(-0.02, 0.03, dot(normalize(position), up)));
-        vAlpha = above * max(fade, space);
+        // Above the local horizon, or anywhere far out in space; fading out by day, and behind haze
+        float sinE = dot(normalize(position), up);
+        float above = max(space, smoothstep(-0.02, 0.03, sinE));
+        float clear = hazeDensity > 0.0 ? exp(-hazeDensity * min(hazeTop / max(sinE, 0.0005), 1000.0)) : 1.0;
+        vAlpha = above * max(fade, space) * clear;
         vColour = colour;
         gl_PointSize = size * pixelRatio;
         gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
@@ -422,7 +740,7 @@ scene.add(celestialGroup);
 // The moon (with the sun): a small sphere lit from the direction of the sun, so its phase is right. Shown about
 // 2.5× its real size (0.5°), so it can be seen.
 const moonMaterial = new THREE.ShaderMaterial({
-  uniforms: { sunDir: { value: new THREE.Vector3(0, 0, 1) }, night: { value: 1 } },
+  uniforms: { sunDir: { value: new THREE.Vector3(0, 0, 1) }, night: { value: 1 }, clear: { value: 1 } }, // clear: seen through haze
   transparent: true,
   depthWrite: false,
   vertexShader: /* glsl */ `
@@ -433,12 +751,12 @@ const moonMaterial = new THREE.ShaderMaterial({
     }`,
   fragmentShader: /* glsl */ `
     uniform vec3 sunDir;
-    uniform float night;
+    uniform float night, clear;
     varying vec3 vNormal;
     void main() {
       float lit = smoothstep(-0.04, 0.06, dot(normalize(vNormal), normalize(sunDir)));
       vec3 c = mix(vec3(0.035, 0.04, 0.05), vec3(0.93, 0.91, 0.86), lit); // the dark part faintly visible (earthshine)
-      gl_FragColor = vec4(c, max(lit, night)); // by day the dark part is the blue sky
+      gl_FragColor = vec4(c, max(lit, night) * clear); // by day the dark part is the blue sky
     }`,
 });
 const moon = new THREE.Mesh(new THREE.SphereGeometry(0.0115, 32, 16), moonMaterial);
@@ -450,6 +768,15 @@ const sunState = { dir: null, elevation: null, azimuth: null };
 const fill = new THREE.DirectionalLight(0xffffff, 0.5);
 fill.position.set(1, 1.5, -1);
 scene.add(fill);
+
+// The colour of the ground, the earth around it and the lines on them is their own colour (the map brightness, the
+// plain ground) times the light on them: white, or with Realistic light what the sun and the sky give at the time.
+const groundLight = new THREE.Color(1, 1, 1);
+// set: gives the material's own colour, e.g. (c) => c.setScalar(0.8)
+function groundColour(mat, set) {
+  set((mat.userData.own ??= new THREE.Color()));
+  mat.color.copy(mat.userData.own).multiply(groundLight);
+}
 
 // Everything in dataGroup is in "unscaled" world units; its z scale is the vertical scale.
 const dataGroup = new THREE.Group();
@@ -518,7 +845,11 @@ const sliceMaterial = new THREE.ShaderMaterial({
       }
       #ifdef USE_FOG
         // Output is not colour-managed here, so fade towards the sRGB haze colour.
-        c = mix(c, pow(fogColor, vec3(1.0 / 2.2)), smoothstep(fogNear, fogFar, vFogDepth));
+        #ifdef FOG_EXP2
+          c = mix(c, pow(fogColor, vec3(1.0 / 2.2)), 1.0 - exp(-fogDensity / gl_FragCoord.w)); // a visibility, see updateHaze
+        #else
+          c = mix(c, pow(fogColor, vec3(1.0 / 2.2)), smoothstep(fogNear, fogFar, vFogDepth));
+        #endif
       #endif
       gl_FragColor = vec4(c, opacity);
     }`,
@@ -550,7 +881,65 @@ const haze = new THREE.Fog(0x4a5a6a, 1, 2);
 const tmpBox = new THREE.Box3();
 const tmpSphere = new THREE.Sphere();
 
+// With a Visibility (view bar; walking, flying or orbiting) the haze is the air's, as on the real Earth: everything fades with its
+// distance into the colour of the haze, exp(-3 × distance / visibility) of it left (the meteorological optical
+// range: 5% at the visibility). The ground, the KNMI and the earth around the data by the scene's (exponential)
+// fog; the volume per sample by its real distance; the sky, the stars, the sun and the moon by the way their line
+// of sight has in the layer of haze, the lowest HAZE_TOP_KM: hardly any straight up, all of it towards the
+// horizon, where sky and ground meet in the haze. Light by day, dim at night (or light without the sun, as the
+// scene is then lit as by day). Otherwise the haze is a depth cue over the data, from its near side to about
+// 2 radii / Haze amount behind it.
+const HAZE_TOP_KM = 1.5;
+const HAZE_DAY = new THREE.Color(0xd3dbe3), HAZE_NIGHT = new THREE.Color(0x5d6a78);
+const airFog = new THREE.FogExp2(0xd3dbe3, 0);
+const hazeAir = { density: 0, top: HAZE_TOP_KM }; // per km, and km above the eyes; density 0: no visibility set
+const hazeShown = new THREE.Color();
+// How much shows through the haze along a line of sight, by the sine of its elevation
+const hazeClear = (sinE) => (hazeAir.density > 0 ? Math.exp(-hazeAir.density * Math.min(hazeAir.top / Math.max(sinE, 5e-4), 1000)) : 1);
+const walkVisibility = () => Number($('vcWalkVisibility').value); // km, 0 = off
 function updateHaze() {
+  const visibility = state.geo ? walkVisibility() : 0;
+  hazeAir.density = visibility > 0 ? 3 / visibility : 0;
+  let eyeKm = 0;
+  if (visibility > 0) {
+    eyeKm = Math.max((altitudeOf(camera.position) - groundUnder(camera.position)) / walkStretch(), 0); // above the ground, real
+    hazeAir.top = Math.max(HAZE_TOP_KM - eyeKm, 0);
+    if (realLight.on) airFog.color.copy(realLight.haze);
+    else airFog.color.copy(HAZE_NIGHT).lerp(HAZE_DAY, sunState.dir ? skyDomeMaterial.uniforms.daylight.value : 1);
+    // From above the haze only the last part of the way to the ground is in it, and that way is steep: as much
+    // shorter as the heights of the scene are stretched (from within the haze you look along the ground)
+    const above = THREE.MathUtils.clamp((eyeKm - HAZE_TOP_KM) / (2 * HAZE_TOP_KM), 0, 1);
+    airFog.density = hazeAir.density * Math.min(1, HAZE_TOP_KM / Math.max(eyeKm, 1e-6)) * (1 + above * (1 / walkStretch() - 1));
+    skyDomeMaterial.uniforms.hazeBelow.value = eyeKm > HAZE_TOP_KM ? HAZE_TOP_KM : 1000;
+    hazeShown.copy(airFog.color).convertLinearToSRGB(); // the sky's shader writes colours as shown
+    skyDomeMaterial.uniforms.hazeColor.value.set(hazeShown.r, hazeShown.g, hazeShown.b);
+  }
+  for (const u of [skyDomeMaterial.uniforms, starUniforms]) {
+    u.hazeDensity.value = hazeAir.density;
+    u.hazeTop.value = hazeAir.top;
+  }
+  // The earth around the data is normally left out of the haze (its colour would lighten it again); with a
+  // visibility it fades too, or it would show sharp beyond the haze at the horizon
+  for (const o of earthGroup.children) {
+    if (o.isMesh && o.material.fog !== visibility > 0) {
+      o.material.fog = visibility > 0;
+      o.material.needsUpdate = true;
+    }
+  }
+  volumeUniforms.fogFade.value = visibility > 0 ? 1 : 0;
+  if (visibility > 0) {
+    // In the volume by the real distance: heights count unstretched (see hazeDistance in volume.js)
+    const u = volumeUniforms;
+    u.fogEye.value.copy(camera.position);
+    upAt(camera.position, u.fogUp.value);
+    u.fogStretch.value = walkStretch();
+    u.fogTop.value = HAZE_TOP_KM;
+    u.fogEyeH.value = eyeKm;
+    u.fogGround.value = EARTH_RADIUS + groundUnder(camera.position);
+    if (state.volume) u.localToWorld.value = state.volume.mesh.matrixWorld; // the same matrix, kept up to date
+    scene.fog = airFog; // scene units are km horizontally
+    return;
+  }
   scene.fog = $('hazeOn').checked && state.geo ? haze : null;
   if (!scene.fog) return;
   dataBounds(tmpBox).getBoundingSphere(tmpSphere);
@@ -577,12 +966,17 @@ const FLY_CODES = new Set([
 const deg = THREE.MathUtils.degToRad;
 const FLY = {
   maxSpeed: 0.15, // fraction of the scene extent per second, ×2 with Shift: never fast
-  accel: 0.12, // same unit, per second
-  maxPitch: deg(25), // per second: gentle, a full loop in about 15 s
-  maxRoll: deg(40), // per second
-  maxYaw: deg(20), // per second
+  // The throttle starts slowly and builds up: the speed grows by this part of itself per second (so it doubles in
+  // under a second), from a start speed that is low near the ground (startSpeed, scene km/s: a walking pace for
+  // the stretched walker) and higher the higher you are (startPerHeight of the height above the ground, per second)
+  growth: 0.9,
+  startSpeed: 0.03,
+  startPerHeight: 0.15,
+  maxPitch: deg(12), // per second: gentle, a full loop in about 30 s
+  maxRoll: deg(20), // per second
+  maxYaw: deg(12), // per second
   response: 2, // per second: how fast the rotation rates follow the keys, and fade after them (a tap is a small correction)
-  turnRate: deg(25), // per second: the coordinated turn at 90° bank and full speed
+  turnRate: deg(25), // per second: the coordinated turn at 90° bank, from the start speed on
   levelRate: 1.5, // per second, while R is held
 };
 // active: the plane has the camera; speed in scene units/s; pitch, roll, yaw: rates in rad/s
@@ -609,7 +1003,66 @@ function localUp(out) {
 // a distance where all the data is in view (or stays further out) at a moderate elevation; after that, dragging
 // and zooming change the circle and it goes on from there.
 const TOUR = { period: 120, bob: THREE.MathUtils.degToRad(6), bobPeriod: 40, settle: 3 };
-const tour = { active: false, time: 0, settle: 0, distance: 0, elevation: 0, shown: null };
+// slow: Fly around slow, a turn in four times as long
+const TOUR_SLOW = 4;
+const tour = { active: false, slow: false, plane: false, time: 0, settle: 0, distance: 0, elevation: 0, shown: null };
+// Fly around as a plane (Move): the camera flies through the data by itself, like a fast plane on autopilot. Its
+// course is a figure of eight over the data area (PLANE.across and PLANE.along of its width and depth), a lap in
+// PLANE.period seconds, climbing and descending between PLANE.low and PLANE.high of the data's height; the nose
+// points along the course, a little down (PLANE.nose), and it banks into its turns, more the tighter they are. On
+// the globe the same course lies over the curved data. It starts from where the camera is, easing onto the course
+// in PLANE.settle seconds. A flight key takes over from the autopilot as it flies; the mouse goes back to orbiting
+// (or looking around).
+const PLANE = {
+  period: 150, across: 0.36, along: 0.22, low: 0.3, high: 0.5, climbs: 2, settle: 4,
+  nose: THREE.MathUtils.degToRad(2), ahead: 0.6, bank: 5, maxBank: THREE.MathUtils.degToRad(40),
+};
+const planeTmp = {
+  a: new THREE.Vector3(), b: new THREE.Vector3(), c: new THREE.Vector3(), f1: new THREE.Vector3(), f2: new THREE.Vector3(),
+  up: new THREE.Vector3(), left: new THREE.Vector3(), m: new THREE.Matrix4(), o: new THREE.Vector3(), q: new THREE.Quaternion(), place: [],
+};
+// Where the plane is t seconds into its course, in the scene
+function planeAt(t, out) {
+  const { px, py, zmin, zmax } = state.geo;
+  const th = (2 * Math.PI * t) / PLANE.period;
+  const x = (px[0] + px.at(-1)) / 2 + PLANE.across * (px.at(-1) - px[0]) * Math.sin(th);
+  const y = (py[0] + py.at(-1)) / 2 + PLANE.along * (py.at(-1) - py[0]) * Math.sin(2 * th);
+  const z = zmin + (zmax - zmin) * (PLANE.low + (PLANE.high - PLANE.low) * (0.5 + 0.5 * Math.sin(PLANE.climbs * th + 1)));
+  if (globe) return out.fromArray(globe.place(x, y, z, planeTmp.place));
+  return out.set(x, y, z * vscale());
+}
+function planeTour(progress, dt) {
+  tour.time += progress;
+  const { a, b, c, f1, f2, up, left, m, o, q } = planeTmp;
+  planeAt(tour.time, a);
+  planeAt(tour.time + PLANE.ahead, b);
+  planeAt(tour.time + 2 * PLANE.ahead, c);
+  f1.subVectors(b, a).normalize();
+  f2.subVectors(c, b).normalize();
+  upAt(a, up);
+  // Banking into the turn: by how fast the course turns (to the left: the left wing down)
+  const turn = Math.atan2(left.crossVectors(f1, f2).dot(up), f1.dot(f2)) / PLANE.ahead; // rad/s, left positive
+  const bank = THREE.MathUtils.clamp(Math.atan(turn * PLANE.bank), -PLANE.maxBank, PLANE.maxBank);
+  left.crossVectors(up, f1).normalize();
+  // The nose a little down, for the ground and the clouds below; on the globe as far down as the horizon lies
+  // lower from that height (heights are stretched, so it is a long way down)
+  const dip = globe ? Math.acos(Math.min(1, (EARTH_RADIUS + groundUnder(a)) / a.distanceTo(o.fromArray(globe.centre)))) : 0;
+  f1.addScaledVector(up, -Math.tan(PLANE.nose + dip)).normalize();
+  up.multiplyScalar(Math.cos(bank)).addScaledVector(left, Math.sin(bank));
+  q.setFromRotationMatrix(m.lookAt(o.set(0, 0, 0), f1, up));
+  if (tour.settle < 1) {
+    // From where the camera was onto the course
+    tour.settle = Math.min(1, tour.settle + dt / PLANE.settle);
+    const e = tour.settle * tour.settle * (3 - 2 * tour.settle);
+    camera.position.lerpVectors(tour.from.p, a, e);
+    camera.quaternion.slerpQuaternions(tour.from.q, q, e);
+  } else {
+    camera.position.copy(a);
+    camera.quaternion.copy(q);
+  }
+  return true;
+}
+
 
 // Seconds of circling since the previous frame: without an animation the real time (dt); while animating the
 // shown time that passed, at the pace of the animation (frame time per time step), 0 when it did not move forward
@@ -627,9 +1080,21 @@ function tourProgress(dt) {
 }
 const tourTmp = { off: new THREE.Vector3(), z: new THREE.Vector3(0, 0, 1), center: new THREE.Vector3() };
 
-function startTour() {
+function startTour(plane = false) {
   if (!state.geo) return;
+  stopWalk();
   endFlight();
+  if (tour.active) stopTour(); // from the one way of flying around to the other
+  leaveLook(); // flying around is around the orbit point
+  if (plane) {
+    Object.assign(tour, {
+      active: true, plane: true, time: 0, settle: 0, shown: null,
+      from: { p: camera.position.clone(), q: camera.quaternion.clone() },
+    });
+    controls.enabled = false; // the plane has its own attitude, as while flying with the keys
+    requestRender();
+    return;
+  }
   // Most of the Earth: spinning around it about its axis, near the equator; otherwise circling the data
   const earth = earthCentred();
   if (earth) setOrbitUp(northAxis());
@@ -664,15 +1129,18 @@ const toAxisFrame = (v) => v.applyQuaternion(axisQ.setFromUnitVectors(camera.up,
 const fromAxisFrame = (v) => v.applyQuaternion(axisQ.setFromUnitVectors(SCENE_Z, camera.up));
 
 function stopTour() {
-  tour.active = false;
+  const plane = tour.active && tour.plane;
+  tour.active = tour.plane = false;
   $('vcTour').checked = false;
+  if (plane) handOverToMouse(); // from where the plane is, looking where it flew
 }
 
 // Moves the camera along the circle; true while touring (so the view keeps being drawn)
 function updateTour(dt) {
-  if (!tour.active || flight.active || !state.geo) return false;
+  if (!tour.active || flight.active || walk.active || !state.geo) return false;
   const progress = tourProgress(dt);
   if (!progress && tour.settle >= 1) return false; // the animation stands still: so does the camera
+  if (tour.plane) return planeTour(progress, dt);
   const prevTime = tour.time;
   tour.time += progress;
   const off = toAxisFrame(tourTmp.off.copy(camera.position).sub(controls.target)); // z along the camera's up
@@ -687,7 +1155,7 @@ function updateTour(dt) {
     el += (tour.elevation - el) * k;
   }
   // Around, and a little up and down
-  az -= ((2 * Math.PI) / TOUR.period) * progress;
+  az -= ((2 * Math.PI) / (TOUR.period * (tour.slow ? TOUR_SLOW : 1))) * progress;
   const w = (2 * Math.PI) / TOUR.bobPeriod;
   el += TOUR.bob * (Math.sin(tour.time * w) - Math.sin(prevTime * w));
   el = tour.earth
@@ -700,7 +1168,11 @@ function updateTour(dt) {
 
 function startFlight() {
   if (flight.active || !state.geo) return;
+  // From the autopilot (Fly around as a plane) the keys take over at the speed it flew
+  const planeSpeed = tour.plane ? planeTmp.a.distanceTo(planeTmp.b) / PLANE.ahead : 0;
   if (tour.active) stopTour(); // the keys take over
+  leaveLook();
+  flight.speed = planeSpeed;
   flight.active = true;
   controls.enabled = false;
   flight.q.copy(camera.quaternion);
@@ -714,28 +1186,128 @@ function endFlight() {
   if (!flight.active) return;
   stopFlight();
   flight.active = false;
+  handOverToMouse();
+}
+// To the mouse, in the way chosen under Move: orbiting (the orbit point goes ahead, see above) or looking around
+function handOverToMouse() {
   const { dir, center } = handoverTmp;
   dir.set(0, 0, -1).applyQuaternion(camera.quaternion);
   dataBounds(tmpBox).getCenter(center);
   const along = center.sub(camera.position).dot(dir);
   const distance = along > state.geo.ext * 0.02 ? along : state.geo.ext * 0.3;
   controls.target.copy(camera.position).addScaledVector(dir, distance);
-  controls.enabled = true;
+  if (mouseMode === 'look') startLook();
+  else controls.enabled = true;
   requestRender();
 }
+
+// ---------------------------------------------------------------- looking around
+// Look around (Move in the view bar): the other way to use the mouse. The camera stays where it is: dragging turns
+// the view, which follows the mouse as in a panorama (and as while walking), and the wheel moves forward and back
+// along the line of sight, a part of the height above the ground per notch, so slowly near the ground and fast
+// from high up. Dragging with the right button moves you over the ground, as if you drag the ground: sideways, and
+// forward and back along your heading; with Shift up and down. Also by the height above the ground per pixel. Orbiting turns the camera around a point far ahead instead, which swings you away from where you
+// stood: awkward after walking or flying to a place. The flight keys still fly, and the mouse then looks around
+// again. mouseMode: what the mouse does when it has the camera, 'orbit' or 'look'.
+let mouseMode = 'orbit';
+// wheel per notch, move per pixel: parts of the height (0.003: about as far as the ground under the mouse moves)
+const LOOK = { dragRate: deg(0.2), maxPitch: deg(89), wheel: 0.18, move: 0.003 };
+// fwd: the heading (horizontal unit vector), pitch: looking up (rad)
+const look = { active: false, fwd: new THREE.Vector3(0, 1, 0), pitch: 0, distance: 1, drag: null };
+const lookTmp = { up: new THREE.Vector3(), dir: new THREE.Vector3(), m: new THREE.Matrix4(), o: new THREE.Vector3() };
+
+// The view from the heading and pitch, with its top up; the orbit point stays ahead, for when orbiting takes over
+function applyLookView() {
+  const { up, dir, m, o } = lookTmp;
+  upAt(camera.position, up);
+  look.fwd.addScaledVector(up, -look.fwd.dot(up)); // horizontal where the camera is now
+  if (look.fwd.lengthSq() < 1e-12) look.fwd.set(1, 0, 0).addScaledVector(up, -up.x);
+  look.fwd.normalize();
+  dir.copy(look.fwd).multiplyScalar(Math.cos(look.pitch)).addScaledVector(up, Math.sin(look.pitch));
+  camera.quaternion.setFromRotationMatrix(m.lookAt(o.set(0, 0, 0), dir, up));
+  controls.target.copy(camera.position).addScaledVector(dir, look.distance);
+  requestRender();
+}
+// Takes the camera as it is (levelling it: a roll is dropped)
+function startLook() {
+  if (!state.geo) return;
+  const { up, dir } = lookTmp;
+  upAt(camera.position, up);
+  dir.set(0, 0, -1).applyQuaternion(camera.quaternion);
+  look.pitch = THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(dir.dot(up), -1, 1)), -LOOK.maxPitch, LOOK.maxPitch);
+  look.fwd.copy(dir).addScaledVector(up, -dir.dot(up));
+  if (look.fwd.lengthSq() < 1e-6) look.fwd.set(0, 1, 0).applyQuaternion(camera.quaternion).multiplyScalar(dir.dot(up) > 0 ? -1 : 1); // straight up or down: by the top of the view
+  look.distance = Math.max(camera.position.distanceTo(controls.target), state.geo.ext * 0.05);
+  look.active = true;
+  look.drag = null;
+  controls.enabled = false;
+  applyLookView();
+  showKeysHint();
+}
+// Back to orbiting, around the point ahead
+function leaveLook() {
+  if (!look.active) return;
+  look.active = false;
+  look.drag = null;
+  controls.enabled = true;
+  showKeysHint();
+}
+canvas.addEventListener('pointerdown', (e) => {
+  if (!look.active || (e.button !== 0 && e.button !== 2)) return;
+  look.drag = { x: e.clientX, y: e.clientY, move: e.button === 2 }; // left: look, right: move
+  try { canvas.setPointerCapture(e.pointerId); } catch { /* e.g. a synthetic event */ }
+});
+canvas.addEventListener('contextmenu', (e) => { if (look.active || walk.active) e.preventDefault(); }); // the right button moves, or drags the scene
+canvas.addEventListener('pointermove', (e) => {
+  if (!look.active || !look.drag) return;
+  const dx = e.clientX - look.drag.x, dy = e.clientY - look.drag.y;
+  look.drag.x = e.clientX;
+  look.drag.y = e.clientY;
+  const up = upAt(camera.position, lookTmp.up);
+  if (look.drag.move) {
+    // As if the ground is dragged: to the right moves you left, towards you moves you forward (with Shift: up)
+    const height = Math.max(altitudeOf(camera.position) - groundUnder(camera.position), groundClearance());
+    const step = LOOK.move * Math.max(height, state.geo.ext * 1e-5);
+    const right = lookTmp.dir.crossVectors(look.fwd, up);
+    camera.position.addScaledVector(right, -dx * step).addScaledVector(e.shiftKey ? up : look.fwd, dy * step);
+    keepAboveGround();
+  } else {
+    look.fwd.applyAxisAngle(up, dx * LOOK.dragRate);
+    look.pitch = THREE.MathUtils.clamp(look.pitch + dy * LOOK.dragRate, -LOOK.maxPitch, LOOK.maxPitch);
+  }
+  applyLookView();
+});
+for (const type of ['pointerup', 'pointercancel']) canvas.addEventListener(type, () => { look.drag = null; });
+canvas.addEventListener('wheel', (e) => {
+  if (!look.active || !state.geo) return;
+  e.preventDefault();
+  // Forward (wheel up) or back along the line of sight: a part of the height above the ground per notch
+  const height = Math.max(altitudeOf(camera.position) - groundUnder(camera.position), groundClearance());
+  const notches = THREE.MathUtils.clamp(-e.deltaY / 100, -3, 3);
+  const dir = lookTmp.dir.set(0, 0, -1).applyQuaternion(camera.quaternion);
+  camera.position.addScaledVector(dir, notches * LOOK.wheel * Math.max(height, state.geo.ext * 1e-5));
+  keepAboveGround();
+  applyLookView();
+}, { passive: false });
 // Capture phase: before OrbitControls sees the event, so the same drag or wheel already orbits
-for (const type of ['pointerdown', 'wheel']) canvas.addEventListener(type, () => endFlight(), { capture: true, passive: true });
+for (const type of ['pointerdown', 'wheel']) canvas.addEventListener(type, () => { endFlight(); if (tour.plane) stopTour(); }, { capture: true, passive: true });
 
 const isTyping = (el) => el && (el.isContentEditable || ['INPUT', 'SELECT', 'TEXTAREA'].includes(el.tagName));
 window.addEventListener('keydown', (e) => {
+  if (walk.active && e.code === 'Escape' && !isTyping(document.activeElement)) {
+    stopWalk();
+    return;
+  }
   if (!FLY_CODES.has(e.code) || isTyping(document.activeElement) || e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.code === 'Space') {
-    // Space stops the flight; it must not also press a focused button such as play
+    // Space stops the flight (or the walk); it must not also press a focused button such as play
     if (document.activeElement?.tagName === 'BUTTON') document.activeElement.blur();
-    stopFlight();
+    if (walk.active) stopWalking();
+    else if (flight.active) stopFlight();
+    else flyKeys.add(e.code); // orbiting: Space goes up, see orbitLift
   } else {
     flyKeys.add(e.code);
-    if (!e.code.startsWith('Shift')) startFlight();
+    if (!walk.active && !e.code.startsWith('Shift')) startFlight(); // while walking the same keys walk
   }
   e.preventDefault(); // arrow keys and space would scroll the panel
 });
@@ -750,10 +1322,13 @@ function fly(dt) {
   const k = (code) => (flyKeys.has(code) ? 1 : 0);
   if (!flyKeys.size && !flightMoving()) return;
   const boost = k('ShiftLeft') || k('ShiftRight') ? 2 : 1;
-  const ext = state.geo.ext, max = ext * FLY.maxSpeed * boost, a = ext * FLY.accel * boost;
+  const ext = state.geo.ext, max = ext * FLY.maxSpeed * boost;
   const throttle = k('KeyW') - k('KeyS');
+  // The height above the ground (on the globe above the sphere: looking the ground up there costs too much per frame)
+  const height = Math.max(globe ? altitudeOf(camera.position) : camera.position.z - groundUnder(camera.position), 0);
+  const startSpeed = Math.min(Math.max(FLY.startSpeed, FLY.startPerHeight * height), max);
   // Past zero the plane flies backwards, up to the same top speed
-  if (throttle) flight.speed = THREE.MathUtils.clamp(flight.speed + throttle * a * dt, -max, max);
+  if (throttle) flight.speed = THREE.MathUtils.clamp(flight.speed + throttle * Math.max(Math.abs(flight.speed), startSpeed) * FLY.growth * boost * dt, -max, max);
   else if (Math.abs(flight.speed) > max) flight.speed = Math.sign(flight.speed) * (max + (Math.abs(flight.speed) - max) * Math.exp(-dt)); // after Shift: back to the top speed
   // Rates follow the keys smoothly, and fade without them
   const f = 1 - Math.exp(-FLY.response * dt);
@@ -772,7 +1347,7 @@ function fly(dt) {
   localUp(up);
   right.set(1, 0, 0).applyQuaternion(att);
   const sinBank = -right.dot(up); // > 0: right wing down
-  const turn = FLY.turnRate * sinBank * THREE.MathUtils.clamp(flight.speed / (ext * FLY.maxSpeed), -1, 1);
+  const turn = FLY.turnRate * sinBank * THREE.MathUtils.clamp(flight.speed / startSpeed, -1, 1); // in full from the start speed
   if (turn) att.premultiply(q.setFromAxisAngle(up, -turn * dt));
   // R: level out, wings level and nose to the horizon, keeping the heading
   if (k('KeyR')) {
@@ -793,14 +1368,731 @@ function fly(dt) {
   controls.target.copy(camera.position).addScaledVector(fwd, flight.targetDistance); // for when the mouse takes over
 }
 
-// Position, height, speed and heading while flying, at the bottom right of the view
+// ---------------------------------------------------------------- walking
+// Walk (view bar): over the Earth's surface like a person instead of flying. The eyes are 5 m above the ground
+// (Height beside it: from a person's 1.7 m up to 1 km),
+// stretched like every height (KM_SCALE scene units per km, times the vertical scale), the head stays upright and
+// the pace is set beside it (Pace: a car's 100 km/h by default; Shift goes three times as fast). The walker is stretched
+// like the heights, so the pace is too (see walkStretch): 5 km/h feels like walking, and covers 10× as much of the
+// map at vertical scale ×2. On the globe the ground curves away
+// with the Earth. The ground is the map under the data, and outside it the earth surface around the data. These
+// are normally drawn well below the data and below each other; while walking they lie at the bottom of the data, a
+// hair apart (see walkLayers), so the map is under your feet, not a cliff above you. The labels along the box are
+// a quarter of their size meanwhile.
+//   W/S  forward / back       A/D  step left / right     ←/→  turn          ↑/↓  look up / down
+//   R    look straight ahead  Shift  3× the pace         Space stop         Esc  stop walking
+//   drag with the mouse: look around (the view follows the mouse, as in a panorama)
+// Switching it on glides down to De Bilt (the Netherlands), facing the KNMI tower with its white radar dome and the
+// KNMI buildings, which stand there as a reference for size (see knmiTower); switching it off leaves you where you
+// are: the mouse orbits from there, and the keys fly on from there.
+const WALK = {
+  run: 3,
+  response: 6, // per second: how fast the pace and turning follow the keys, and fade after them
+  turnRate: deg(60), // per second
+  lookRate: deg(45), // per second
+  dragRate: deg(0.2), // per pixel dragged
+  mouseRate: deg(0.12), // per pixel the captured mouse moves
+  maxPitch: deg(85),
+  startPitch: deg(5), // a little above the horizon, where the clouds are
+  landTime: 2.5, // seconds of gliding down
+  fallRate: 3, // per second: towards a new eye height, or the ground
+  startSouth: 350, // m south of the KNMI tower in De Bilt, facing it (see walkLandingPoint)
+  labelScale: 1 / 4, // the labels along the box while walking
+};
+// fwd: the heading (horizontal unit vector); pitch: looking up (rad); pace, side: speeds in scene km/s; turn, look:
+// rates in rad/s; landing: the glide down while it lasts; before: the view to go back to
+const walk = { active: false, fwd: new THREE.Vector3(), pitch: 0, pace: 0, side: 0, turn: 0, look: 0, falling: false, landing: null, before: null, drag: null, held: false };
+const walkTmp = {
+  up: new THREE.Vector3(), right: new THREE.Vector3(), dir: new THREE.Vector3(), c: new THREE.Vector3(), p: new THREE.Vector3(),
+  m: new THREE.Matrix4(), o: new THREE.Vector3(), q: new THREE.Quaternion(),
+};
+// How much bigger than a person the walker is: as much as every height in the scene is stretched (KM_SCALE scene
+// units per km, times the vertical scale). The eyes are that much higher, so the pace is that much faster too:
+// otherwise the ground goes by as slowly as seen from a tower, and walking at 5 km/h would hardly seem to move.
+const walkStretch = () => KM_SCALE * (globe ? globe.vscale : vscale());
+const eyeKm = () => Number($('vcWalkHeight').value) / 1000; // Height in the view bar (m), as for a person
+const walkEye = () => eyeKm() * walkStretch();
+const fmtPace = (kmh) => (kmh >= 3600 ? `${fmt(kmh / 3600, kmh < 36000 ? 1 : 0)} km/s` : `${fmt(kmh, kmh < 10 ? 1 : 0)} km/h`);
+const walkMoving = () => !!walk.landing || walk.falling || walk.pace !== 0 || walk.side !== 0 || walk.turn !== 0 || walk.look !== 0;
+const stopWalking = () => { walk.pace = walk.side = walk.turn = walk.look = 0; };
+
+// The vertical at a point: +z, on the globe away from the Earth's centre
+function upAt(p, out) {
+  return globe ? out.copy(p).sub(walkTmp.c.fromArray(globe.centre)).normalize() : out.set(0, 0, 1);
+}
+// Height of a point: its z, on the globe above the sphere
+function altitudeOf(p) {
+  return globe ? p.distanceTo(walkTmp.c.fromArray(globe.centre)) - EARTH_RADIUS : p.z;
+}
+// Puts p at a height along its vertical
+function setAltitude(p, h) {
+  if (!globe) { p.z = h; return p; }
+  const c = walkTmp.c.fromArray(globe.centre);
+  return p.sub(c).setLength(EARTH_RADIUS + h).add(c);
+}
+// The gap between the layers while walking, in scene units: far below the eyes
+const walkGap = () => 0.00025 * walkStretch(); // 25 cm for a person, whatever the eye height
+
+// While walking: the borders at the bottom of the data, the map under the data a hair below them and the earth
+// around it a hair below that (normally they are drawn well apart: see buildBorders, buildGround, buildEarth), and
+// the labels along the box small. Flat by moving the groups up, on the globe by scaling them about the Earth's
+// centre. Called every walking frame, as these are rebuilt with a new area or vertical scale; off puts them back.
+let layersLifted = false; // walkLayers(true) laid them at the bottom of the data
+// On the globe, the height above the ground (scene units) below which the map and the Earth have the fine grid
+// (see walkGrid); from higher up the whole Earth is in view, and they are as they are built
+const GLOBE_GRID_BELOW = 200;
+function walkLayers(on) {
+  layersLifted = on && !!state.geo;
+  const s = globe ? globe.vscale : vscale(), zmin = state.geo?.zmin ?? 0;
+  const level = zmin * s - walkGap(); // of the ground you walk on: the map under the data
+  const height = layersLifted ? Math.max(altitudeOf(camera.position) - level, 0) : 0;
+  // How far the borders are above the map and the earth below it. Flat: a hair, and the order of drawing does the
+  // rest (below). On the globe that order cannot be used (the Earth beyond the horizon would be drawn over the
+  // ground nearby), so the depth has to tell them apart: a quarter of the eye height at ground level, and 0.4% of
+  // the height from higher up, where the depth is coarser.
+  const apart = globe ? Math.max(0.25 * walkEye(), 0.004 * height) : walkGap();
+  for (const [group, below, to] of [[mapGroup, 0.002, level + (globe ? apart / 2 : walkGap())], [groundGroup, 0.003, level], [earthGroup, 0.006, level - apart]]) {
+    if (!on || !state.geo) {
+      group.position.set(0, 0, 0);
+      group.scale.set(1, 1, 1);
+    } else {
+      const from = (zmin - layerSize() * below) * s;
+      if (globe) {
+        const k = (EARTH_RADIUS + to) / (EARTH_RADIUS + from);
+        group.scale.setScalar(k);
+        group.position.fromArray(globe.centre).multiplyScalar(1 - k);
+      } else {
+        group.scale.set(1, 1, 1);
+        group.position.set(0, 0, (to - from) / s); // inside dataGroup, whose z is scaled
+      }
+    }
+    group.updateMatrixWorld(true);
+  }
+  // Flat: drawn in this order, the earth without writing its depth: the layers are a hair apart, less than the
+  // depth can tell at a distance, so by depth alone the earth would show through the map on it. The borders
+  // without a depth test.
+  const byOrder = on && !globe;
+  for (const [group, order] of [[earthGroup, -3], [groundGroup, -2], [mapGroup, -1]]) {
+    for (const o of group.children) {
+      o.renderOrder = byOrder ? order : 0;
+      if (group === earthGroup && o.isMesh) o.material.depthWrite = !byOrder;
+      if (group === mapGroup && o.material) o.material.depthTest = !byOrder;
+    }
+  }
+  // The degree lines of the earth are hidden: they are drawn below the map (on the globe above it)
+  for (const o of earthGroup.children) if (o.isLineSegments) o.visible = !on;
+  const fine = layersLifted && (!globe || height < GLOBE_GRID_BELOW);
+  axisGroup.visible = !fine; // the Earth's axis and its N and S: not from the ground (the labels show through it)
+  groundLines.on.value = fine && $('groundGridOn').checked ? groundLines.light : 0;
+  groundLines.height.value = height;
+  for (const group of [groundGroup, earthGroup]) {
+    const mesh = group.children.find((o) => o.isMesh);
+    if (!mesh) continue;
+    walkGrid(mesh, fine, height);
+    if (fine) addGroundLines(mesh.material);
+  }
+  // Their depth offset without the slope part: seen from eye height nearly edge-on, that part pushes them beyond the
+  // far plane, and they would not be drawn at all. The constant part keeps the earth behind the map.
+  for (const group of [groundGroup, earthGroup]) {
+    for (const o of group.children) {
+      const m = o.material;
+      if (!m?.polygonOffset) continue;
+      m.userData.offsetFactor ??= m.polygonOffsetFactor;
+      m.polygonOffsetFactor = on ? 0 : m.userData.offsetFactor;
+    }
+  }
+  for (const label of labelGroup.children) {
+    const base = (label.userData.baseScale ??= label.scale.clone());
+    label.scale.copy(base).multiplyScalar(on ? WALK.labelScale : 1);
+  }
+  placeKnmiTower(layersLifted);
+}
+
+// The KNMI tower in De Bilt with its white radar dome, a reference for size while walking: the antenna, in the
+// centre of the dome, about 44 m up, the dome about 7 m across. In metres, KM_SCALE scene units per km as the
+// heights of the scene have, so with its true shape at vertical scale ×1 and its top as high as the data at 44 m;
+// the vertical scale stretches its height only, as it does the data's (its footprint on the map stays KM_SCALE
+// times too wide, whatever the vertical scale). In the scene's own frame, not in dataGroup.
+const KNMI_TOWER = { lon: 5.1783, lat: 52.1017 };
+const KNMI_ROSE_RADIUS = 300; // m, of the compass rose around its foot
+const knmiTower = (() => {
+  const group = new THREE.Group();
+  const concrete = new THREE.MeshLambertMaterial({ color: 0xcfcac0 });
+  const dome = new THREE.MeshLambertMaterial({ color: 0xf4f6f8 });
+  const railing = new THREE.MeshLambertMaterial({ color: 0x4f5660, side: THREE.DoubleSide });
+  const upright = (geom) => geom.rotateX(Math.PI / 2); // three.js cylinders stand along y, the scene's up is z
+  const part = (geom, mat, z) => {
+    const mesh = new THREE.Mesh(geom, mat);
+    mesh.position.z = z;
+    group.add(mesh);
+  };
+  part(upright(new THREE.CylinderGeometry(2.2, 2.6, 39, 32)), concrete, 19.5); // the shaft, up to 39 m
+  part(upright(new THREE.CylinderGeometry(4.2, 4.2, 0.5, 40)), concrete, 39.25); // the gallery around the top
+  part(upright(new THREE.CylinderGeometry(4.2, 4.2, 1.1, 40, 1, true)), railing, 40.05); // its railing
+  part(new THREE.SphereGeometry(3.6, 48, 32), dome, 43.6); // the dome around the antenna at 44 m
+  // The KNMI buildings around it, low poly from the 3D BAG (see knmibuildings.js): roofs and walls
+  group.add(knmiBuildingMesh('roofs', 0x6f5d55), knmiBuildingMesh('walls', 0xd8ccb8));
+  // A line straight up through the tower, as the one through the Earth's axis: 2 km up (in its own metres, which
+  // the vertical scale stretches like the heights of the data)
+  const line = new THREE.LineSegments(
+    new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0, 0, 0, 2000], 3)),
+    new THREE.LineBasicMaterial({ color: 0xb8c8da, transparent: true, opacity: 0.55, fog: false }),
+  );
+  line.frustumCulled = false;
+  // A compass rose on the ground around its foot (see compassRoseTexture), true north up: 300 m in radius, a hand
+  // above the ground. Drawn after the ground and without writing its depth; the constant depth offset keeps it in
+  // front of the ground from far away too (no slope part: seen edge-on that would bring it in front of the walls
+  // standing on it).
+  const rose = new THREE.Mesh(new THREE.PlaneGeometry(2 * KNMI_ROSE_RADIUS, 2 * KNMI_ROSE_RADIUS), new THREE.MeshBasicMaterial({
+    map: compassRoseTexture(), transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: 0, polygonOffsetUnits: -8,
+  }));
+  rose.position.z = 0.3;
+  rose.renderOrder = 2;
+  group.userData.rose = rose; // its colour follows the light on the ground
+  group.add(line, rose);
+  group.visible = false;
+  scene.add(group);
+  return group;
+})();
+
+// The compass rose under the KNMI tower: the 32 points of the compass as a star (the four winds long, with a red
+// tip to the north, the four between them shorter, then eight and sixteen shorter still), each in a light and a
+// dark half; rings with a mark per degree, longer every 5 and 10; the degrees every 30; and the letters of the
+// eight winds. Drawn once, on a canvas.
+function compassRoseTexture() {
+  const D = Math.PI / 180; // (drawn while this file is still being set up: before DEG is there)
+  const size = 2048, c = size / 2, R = size * 0.49;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  const light = 'rgba(244, 240, 228, 0.95)', dark = 'rgba(38, 50, 68, 0.9)', red = 'rgba(214, 72, 62, 0.95)', soft = 'rgba(244, 240, 228, 0.16)';
+  // From the centre: a compass bearing (degrees clockwise from north, which is up) and a part of the radius
+  const at = (bearing, r) => [c + R * r * Math.sin(bearing * D), c - R * r * Math.cos(bearing * D)];
+  const path = (points) => {
+    ctx.beginPath();
+    points.forEach(([x, y], n) => (n ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+    ctx.closePath();
+  };
+  // The disc it lies on, and its rings
+  ctx.fillStyle = 'rgba(20, 28, 40, 0.42)';
+  ctx.beginPath();
+  ctx.arc(c, c, R, 0, 2 * Math.PI);
+  ctx.fill();
+  ctx.fillStyle = soft;
+  ctx.beginPath();
+  ctx.arc(c, c, R * 0.3, 0, 2 * Math.PI);
+  ctx.fill();
+  ctx.strokeStyle = light;
+  for (const [r, w] of [[1, 6], [0.905, 2.5], [0.76, 2.5], [0.3, 2], [0.07, 3]]) {
+    ctx.lineWidth = w;
+    ctx.beginPath();
+    ctx.arc(c, c, R * r - w / 2, 0, 2 * Math.PI);
+    ctx.stroke();
+  }
+  // A mark per degree
+  for (let d = 0; d < 360; d++) {
+    const inner = d % 10 === 0 ? 0.915 : d % 5 === 0 ? 0.94 : 0.962;
+    ctx.lineWidth = d % 10 === 0 ? 4 : d % 5 === 0 ? 3 : 1.6;
+    ctx.beginPath();
+    ctx.moveTo(...at(d, inner));
+    ctx.lineTo(...at(d, 0.993));
+    ctx.stroke();
+  }
+  // The star: a point per wind, its left half light and its right half dark, the shorter ones first (under)
+  const point = (bearing, length, spread, base, tip = null) => {
+    const top = at(bearing, length), centre = [c, c];
+    path([centre, at(bearing - spread, base), top]);
+    ctx.fillStyle = light;
+    ctx.fill();
+    path([centre, at(bearing + spread, base), top]);
+    ctx.fillStyle = tip ?? dark;
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = dark;
+    path([centre, at(bearing - spread, base), top, at(bearing + spread, base)]);
+    ctx.stroke();
+  };
+  for (let b = 11.25; b < 360; b += 22.5) point(b, 0.4, 11.25, 0.2);
+  for (let b = 22.5; b < 360; b += 45) point(b, 0.52, 22.5, 0.17);
+  for (let b = 45; b < 360; b += 90) point(b, 0.66, 45, 0.15);
+  for (const b of [90, 180, 270, 0]) point(b, 0.9, 45, 0.15, b === 0 ? red : null);
+  // The winds, and the degrees every 30 between them: upright as seen from the centre
+  const text = (label, bearing, r, px, colour, weight = 600) => {
+    const [x, y] = at(bearing, r);
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(bearing * D);
+    ctx.font = `${weight} ${px}px Georgia, 'Times New Roman', serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineWidth = px * 0.14;
+    ctx.strokeStyle = 'rgba(20, 28, 40, 0.9)';
+    ctx.strokeText(label, 0, 0);
+    ctx.fillStyle = colour;
+    ctx.fillText(label, 0, 0);
+    ctx.restore();
+  };
+  for (let d = 0; d < 360; d += 10) if (d % 90 !== 0) text(String(d), d, 0.86, d % 30 === 0 ? 40 : 26, light, 500);
+  for (const [label, b] of [['NE', 45], ['SE', 135], ['SW', 225], ['NW', 315]]) text(label, b, 0.71, 54, light);
+  for (const [label, b] of [['E', 90], ['S', 180], ['W', 270]]) text(label, b, 0.835, 104, light, 700);
+  text('N', 0, 0.83, 124, red, 700);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = renderer.capabilities.getMaxAnisotropy(); // it is seen nearly edge-on from the ground
+  return tex;
+}
+const knmiTowerPlaced = { geo: null, globe: null, s: 0, walking: false };
+
+// One mesh of all roofs or all walls of the KNMI buildings: every surface triangulated in its own plane (its
+// outline and holes), flat shaded
+function knmiBuildingMesh(kind, color) {
+  const pos = [], n = new THREE.Vector3();
+  for (const building of KNMI_BUILDINGS) {
+    for (const rings of building[kind]) {
+      const pts = rings.map((r) => Array.from({ length: r.length / 3 }, (_, i) => new THREE.Vector3(r[3 * i], r[3 * i + 1], r[3 * i + 2])));
+      // Its plane's normal (Newell), and the two axes most across it to lay it flat
+      n.set(0, 0, 0);
+      const outer = pts[0];
+      for (let i = 0; i < outer.length; i++) {
+        const p = outer[i], q = outer[(i + 1) % outer.length];
+        n.x += (p.y - q.y) * (p.z + q.z);
+        n.y += (p.z - q.z) * (p.x + q.x);
+        n.z += (p.x - q.x) * (p.y + q.y);
+      }
+      const ax = Math.abs(n.x), ay = Math.abs(n.y), az = Math.abs(n.z);
+      const [u, v] = az >= ax && az >= ay ? ['x', 'y'] : ax >= ay ? ['y', 'z'] : ['x', 'z'];
+      const flat = (ring) => ring.map((p) => new THREE.Vector2(p[u], p[v]));
+      const all = pts.flat();
+      for (const [i, j, k] of THREE.ShapeUtils.triangulateShape(flat(outer), pts.slice(1).map(flat))) {
+        for (const m of [i, j, k]) pos.push(all[m].x, all[m].y, all[m].z);
+      }
+    }
+  }
+  const geom = new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geom.computeVertexNormals(); // not indexed: one normal per triangle
+  return new THREE.Mesh(geom, new THREE.MeshLambertMaterial({ color, side: THREE.DoubleSide }));
+}
+
+// The scene point of a lon/lat at height 0 (before the ground is looked up)
+function sceneAtLonLat(lon, lat, out = new THREE.Vector3()) {
+  if (globe) return out.fromArray(globe.placeLonLat(lon, lat, 0));
+  const { lon0, lat0, kx, ky } = state.geo, proj = state.grid.proj;
+  const [gx, gy] = proj ? proj.toRot(lon, lat) : [lon, lat]; // grid coordinates: lon/lat, rotated or in km
+  return out.set((gx - lon0) * kx, (gy - lat0) * ky, 0);
+}
+
+// The point on the ground at a lon/lat (as walkLayers lays the ground)
+function groundPointAt(lon, lat, out = new THREE.Vector3()) {
+  return setAltitude(sceneAtLonLat(lon, lat, out), groundUnder(out));
+}
+
+// Shown with KNMI De Bilt (Appearance), always, as a reference for size; placed on the ground as it is while walking
+// or not (walking: whether the layers are lifted to the bottom of the data, see walkLayers)
+function placeKnmiTower(walking = layersLifted) {
+  knmiTower.visible = $('knmiOn').checked && !!state.geo;
+  if (!knmiTower.visible) return;
+  const s = globe ? globe.vscale : vscale(), placed = knmiTowerPlaced;
+  if (placed.geo === state.geo && placed.globe === globe && placed.s === s && placed.walking === walking) return; // where it is
+  Object.assign(placed, { geo: state.geo, globe, s, walking });
+  const { lon, lat } = KNMI_TOWER, p = groundPointAt(lon, lat, knmiTower.position);
+  // Its x east and y north (the scene's axes can be turned: a rotated pole grid, the globe), z up
+  const up = upAt(p, walkTmp.up), o = sceneAtLonLat(lon, lat, walkTmp.o);
+  const east = sceneAtLonLat(lon + 0.01, lat, walkTmp.right).sub(o), north = sceneAtLonLat(lon, lat + 0.01, walkTmp.dir).sub(o);
+  north.addScaledVector(up, -north.dot(up)).normalize();
+  east.crossVectors(north, up); // exactly across north and up
+  knmiTower.quaternion.setFromRotationMatrix(walkTmp.m.makeBasis(east, north, up));
+  const k = 0.001 * KM_SCALE; // metres → scene units
+  knmiTower.scale.set(k, k, k * s); // the vertical scale stretches the height only (its own z is up)
+}
+
+// Lines on the ground while walking (flat scene), for a sense of distance: every 100 m, 1 km, 10 km and 100 km over
+// the map (the scene's x and y), the wider apart the bolder. Drawn in the shader of the map under the data and of
+// the earth around it, one pixel wide at any distance and faint; each kind fades out where its lines come closer
+// than a few pixels, so towards the horizon the finer ones go first. Under the haze like the ground itself.
+// Appearance → Ground grid switches them off.
+// The higher the eyes, the fewer: each kind is gone when the eyes are higher above the ground than its lines are
+// apart (fading from a third of that), so from 5 m all show, from 200 m those of 10 and 100 km, from far up none.
+// on: 0 without the lines, otherwise how light they are (1, or less in the dark with Realistic light, see light);
+// height: the eyes above the ground, scene units
+const groundLines = { on: { value: 0 }, height: { value: 0 }, light: 1 };
+function addGroundLines(mat) {
+  if (mat.userData.groundLines) return;
+  mat.userData.groundLines = true;
+  // With what the material already does to its shader (the night side on the globe, see addNightShading)
+  const before = mat.onBeforeCompile, keyBefore = mat.customProgramCacheKey?.() ?? '';
+  mat.customProgramCacheKey = () => `${keyBefore}+ground-lines`;
+  mat.onBeforeCompile = (shader, renderer) => {
+    before?.call(mat, shader, renderer);
+    shader.uniforms.groundLinesOn = groundLines.on;
+    shader.uniforms.groundLinesHeight = groundLines.height;
+    // groundXY: the flat scene's x and y of each corner of the fine grid (see walkGrid), also on the globe
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute vec2 groundXY;\nvarying vec2 vGroundXY;')
+      .replace('#include <project_vertex>', '#include <project_vertex>\nvGroundXY = groundXY;');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', /* glsl */ `#include <common>
+        uniform float groundLinesOn, groundLinesHeight;
+        varying vec2 vGroundXY;
+        // Lines every spacing km: 1 on a line, fading to 0 within a pixel beside it, and where they get dense
+        float groundLine(float spacing) {
+          vec2 q = vGroundXY / spacing;
+          vec2 perPixel = max(fwidth(q), vec2(1e-7)); // spacings per pixel, along x and along y
+          vec2 pixels = abs(fract(q - 0.5) - 0.5) / perPixel; // from the nearest line
+          vec2 line = (1.0 - smoothstep(0.5, 1.5, pixels)) * (1.0 - smoothstep(0.08, 0.3, perPixel));
+          return max(line.x, line.y) * (1.0 - smoothstep(0.35, 1.2, groundLinesHeight / spacing)); // fewer from higher up
+        }`)
+      .replace('#include <opaque_fragment>', /* glsl */ `#include <opaque_fragment>
+        if (groundLinesOn > 0.0) {
+          float lines = max(max(0.05 * groundLine(0.1), 0.08 * groundLine(1.0)), max(0.12 * groundLine(10.0), 0.17 * groundLine(100.0))); // faint
+          gl_FragColor.rgb = mix(gl_FragColor.rgb, vec3(groundLinesOn), lines);
+        }`);
+  };
+  mat.needsUpdate = true;
+}
+
+// While walking on the flat scene the map under the data and the earth around it, each two triangles of thousands
+// of km, get a grid that follows you: fine at your feet (half the eye height) and 1.4× coarser with every step
+// away, out to their edges. Across triangles that large the graphics card cannot tell the depth and the distance
+// of the ground at your feet (it comes out km wrong: the wrong layer on top, the ground near you lost in the
+// haze of a visibility); across small ones it can. The texture stays where it is. Off: the two triangles again.
+const WALK_GRID_N = 40, WALK_GRID_GROWTH = 1.4;
+// The same on the globe (see GLOBE_GRID_BELOW), where the map under the data is a grid of 96×96 and the Earth one of
+// 256×128 pieces of tens to hundreds of km: their fine grid is laid in the flat scene's x and y, or in lon and lat,
+// and placed on the globe (mesh.userData.regrid says how, see buildGround and buildGlobeEarth); the corners are
+// kept relative to the one under you, where the mesh is put, as numbers of thousands of km are only exact to
+// decimetres on the graphics card. From higher up the finest step grows with the height.
+function flatRegrid(mesh, geometry) {
+  const { width: w, height: h } = geometry.parameters ?? {};
+  if (!w || !h) return null;
+  return {
+    x0: -w / 2, x1: w / 2, y0: -h / 2, y1: h / 2, key: 'flat', inPlace: true,
+    at: (r) => {
+      const p = mesh.worldToLocal(walkTmp.o.copy(camera.position));
+      return [p.x, p.y, r, r];
+    },
+    place: (x, y, out) => { out[0] = x; out[1] = y; out[2] = 0; },
+    uv: (x, y, out) => { out[0] = x / w + 0.5; out[1] = y / h + 0.5; },
+    xy: (x, y, out) => { out[0] = x + mesh.position.x; out[1] = y + mesh.position.y; },
+  };
+}
+function walkGrid(mesh, on, height = 0) {
+  const ud = mesh.userData;
+  if (!on) {
+    if (ud.flat) {
+      mesh.geometry.dispose();
+      mesh.geometry = ud.flat;
+      mesh.frustumCulled = ud.flatCulled;
+      if (ud.regrid) mesh.position.set(0, 0, 0);
+      mesh.updateMatrixWorld(true);
+      ud.flat = ud.gridAt = null;
+    }
+    return;
+  }
+  const info = ud.regrid ?? flatRegrid(mesh, ud.flat ?? mesh.geometry);
+  if (!info) return;
+  const m = 2 * WALK_GRID_N + 1;
+  if (!ud.flat) {
+    ud.flat = mesh.geometry;
+    ud.flatCulled = mesh.frustumCulled;
+    ud.gridAt = null;
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(m * m * 3), 3));
+    g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(m * m * 2), 2));
+    g.setAttribute('groundXY', new THREE.BufferAttribute(new Float32Array(m * m * 2), 2)); // for the lines on the ground
+    const index = [];
+    for (let j = 0; j < m - 1; j++) {
+      for (let i = 0; i < m - 1; i++) {
+        const a = j * m + i;
+        index.push(a, a + 1, a + m + 1, a, a + m + 1, a + m);
+      }
+    }
+    g.setIndex(index);
+    mesh.geometry = g;
+    mesh.frustumCulled = false; // it changes as you move, and is all around you
+  }
+  // The finest step: half the eye height, a whole number of growth steps more from higher up
+  const base = walkEye() * 0.5;
+  const r = base * WALK_GRID_GROWTH ** Math.max(0, Math.floor(Math.log(Math.max(height * 0.05, base) / base) / Math.log(WALK_GRID_GROWTH)));
+  const [cx, cy, rx, ry] = info.at(r);
+  // Laid again when you have moved a third of the finest step (or it, or the globe, changed)
+  const last = ud.gridAt;
+  if (last && last.r === r && last.key === info.key && Math.abs(cx - last.x) < rx * 0.3 && Math.abs(cy - last.y) < ry * 0.3) return;
+  ud.gridAt = { x: cx, y: cy, r, key: info.key };
+  // The grid lines: at the camera and at growing steps to both sides, within the range, the last ones at its edges
+  const line = (c, step, lo, hi) => Float32Array.from({ length: m }, (_, n) => {
+    const k = n - WALK_GRID_N;
+    if (k === -WALK_GRID_N) return lo;
+    if (k === WALK_GRID_N) return hi;
+    const off = k === 0 ? 0 : Math.sign(k) * step * WALK_GRID_GROWTH ** (Math.abs(k) - 1);
+    return THREE.MathUtils.clamp(c + off, lo, hi);
+  });
+  const xs = line(cx, rx, info.x0, info.x1), ys = line(cy, ry, info.y0, info.y1);
+  const out = [0, 0, 0], origin = [0, 0, 0];
+  if (!info.inPlace) {
+    info.place(xs[WALK_GRID_N], ys[WALK_GRID_N], origin); // the corner under you
+    mesh.position.fromArray(origin);
+    mesh.updateMatrixWorld(true);
+  }
+  const { position: pos, uv, groundXY } = mesh.geometry.attributes;
+  for (let j = 0; j < m; j++) {
+    for (let i = 0; i < m; i++) {
+      const n = j * m + i, x = xs[i], y = ys[j];
+      info.place(x, y, out);
+      pos.setXYZ(n, out[0] - origin[0], out[1] - origin[1], out[2] - origin[2]);
+      info.uv(x, y, out);
+      uv.setXY(n, out[0], out[1]);
+      info.xy(x, y, out);
+      groundXY.setXY(n, out[0], out[1]);
+    }
+  }
+  pos.needsUpdate = uv.needsUpdate = groundXY.needsUpdate = true;
+}
+
+// Height of the ground under a point (as altitudeOf): with the layers as walkLayers puts them the map under the
+// data everywhere; otherwise that, or outside the data area the earth around it, where they are normally drawn
+function groundUnder(p) {
+  const s = globe ? globe.vscale : vscale(), { zmin, px, py } = state.geo;
+  if (layersLifted) return zmin * s - walkGap();
+  const [x, y] = flatXY(p);
+  const inside = x >= px[0] && x <= px.at(-1) && y >= py[0] && y <= py.at(-1);
+  return (zmin - layerSize() * (inside ? 0.003 : 0.006)) * s;
+}
+// The lowest the camera goes above the ground with the mouse (orbiting, flying around): a person's 1.7 m, stretched
+// like the walker. Without it the camera goes through the ground, flat or into the Earth on the globe.
+const groundClearance = () => 0.0017 * walkStretch();
+function keepAboveGround() {
+  if (!state.geo || !state.grid) return;
+  const lowest = groundUnder(camera.position) + groundClearance();
+  if (altitudeOf(camera.position) >= lowest) return;
+  setAltitude(camera.position, lowest);
+  if (!look.active) camera.lookAt(controls.target); // still at the orbit point, from where it is now
+}
+// With the mouse (Move → Orbit or Look around): Shift takes the camera down to the ground and Space up again, while
+// held. The height above the ground changes by a part of itself (ORBIT_LIFT e-folds a second: 1000 km down to 100 m
+// in 8 s, the last metres as calmly as the first kilometres), down to a person's height. Orbiting, the orbit point
+// stays where it is, so the view levels out on the way down, on what you were looking at, and looks down on it
+// again from higher up; looking around, the view stays as it is. Not while dragging to look or move (there Shift
+// with the right button already means up and down). True when the camera moved.
+const ORBIT_LIFT = 1.2;
+function orbitLift(dt) {
+  if (!state.geo || !state.grid || flight.active || walk.active || tour.active || look.drag) return false;
+  const dir = (flyKeys.has('Space') ? 1 : 0) - (flyKeys.has('ShiftLeft') || flyKeys.has('ShiftRight') ? 1 : 0);
+  if (!dir) return false;
+  const ground = groundUnder(camera.position);
+  const height = Math.max(altitudeOf(camera.position) - ground, groundClearance());
+  setAltitude(camera.position, ground + Math.max(height * Math.exp(dir * ORBIT_LIFT * dt), groundClearance()));
+  return true;
+}
+// The near plane near the ground: close enough for the ground at the feet
+const walkNear = () => Math.max(groundClearance() * 0.4, (altitudeOf(camera.position) - groundUnder(camera.position)) * 0.4);
+
+// The camera looking along the heading, pitched up, with its top up
+function applyWalkView(out = camera.quaternion) {
+  const { up, dir, m, o } = walkTmp;
+  upAt(camera.position, up);
+  dir.copy(walk.fwd).multiplyScalar(Math.cos(walk.pitch)).addScaledVector(up, Math.sin(walk.pitch));
+  return out.setFromRotationMatrix(m.lookAt(o.set(0, 0, 0), dir, up));
+}
+// Keeps the heading horizontal where the camera is now (on the globe the vertical turns as you walk)
+function levelHeading() {
+  const up = upAt(camera.position, walkTmp.up);
+  walk.fwd.addScaledVector(up, -walk.fwd.dot(up));
+  if (walk.fwd.lengthSq() < 1e-12) walk.fwd.set(1, 0, 0).addScaledVector(up, -up.x);
+  walk.fwd.normalize();
+}
+
+// Where walking starts: south of the KNMI tower, WALK.startSouth metres in the tower's own (KM_SCALE) metres: the
+// main building, which reaches 180 m south of the tower, is ahead, as wide as from 350 m away
+function walkLandingPoint() {
+  placeKnmiTower(true);
+  const south = walkTmp.p.set(0, -1, 0).applyQuaternion(knmiTower.quaternion); // the tower's own y is north
+  const to = knmiTower.position.clone().addScaledVector(south, WALK.startSouth * 0.001 * KM_SCALE);
+  return setAltitude(to, groundUnder(to));
+}
+
+function startWalk() {
+  if (walk.active || !state.geo) return false;
+  if (tour.active) stopTour();
+  endFlight();
+  leaveLook();
+  walkLayers(true);
+  const to = walkLandingPoint();
+  // Facing the KNMI tower, at the landing point
+  const up = upAt(to, walkTmp.up), dir = walkTmp.dir.copy(knmiTower.position).sub(to);
+  dir.addScaledVector(up, -dir.dot(up));
+  if (dir.lengthSq() < 1e-12) dir.set(0, 1, 0).addScaledVector(up, -up.y); // (not placed: north)
+  walk.fwd.copy(dir).normalize();
+  walk.pitch = WALK.startPitch;
+  stopWalking();
+  const h0 = Math.max(altitudeOf(camera.position) - groundUnder(to), walkEye());
+  walk.landing = { t: 0, from: camera.position.clone(), fromQ: camera.quaternion.clone(), to, h0 };
+  walk.active = true;
+  controls.enabled = false;
+  $('vcWalk').checked = true;
+  showKeysHint();
+  requestRender();
+  return true;
+}
+
+// Nothing changes but who has the camera: you stay where you are, the mouse orbits from there and the keys fly on
+// from there, over the same ground (the layers stay as walkLayers laid them, until a new view: see fitCamera)
+function stopWalk() {
+  if (!walk.active) return;
+  walk.active = false;
+  walk.landing = walk.drag = null;
+  walk.held = false;
+  freeMouse();
+  stopWalking();
+  handOverToMouse();
+  $('vcWalk').checked = false;
+  showKeysHint();
+  requestRender();
+}
+
+// One step of walking; true while the view changes
+function walkStep(dt) {
+  if (!state.geo) return false;
+  if (walk.active || layersLifted) walkLayers(true); // also after walking, while flying on over the same ground
+  if (!walk.active) return false;
+  const p = walkTmp.p;
+  const L = walk.landing;
+  if (L) {
+    // Gliding down: along the ground from above the start to the landing point, the height evenly in its
+    // logarithm (so the last metres take as long as the first kilometres), turning to the walking view
+    L.t = Math.min(1, L.t + dt / WALK.landTime);
+    const e = L.t * L.t * (3 - 2 * L.t);
+    p.lerpVectors(L.from, L.to, e);
+    const h = Math.exp(Math.log(L.h0) + (Math.log(walkEye()) - Math.log(L.h0)) * e);
+    camera.position.copy(setAltitude(p, groundUnder(p) + h));
+    levelHeading();
+    camera.quaternion.slerpQuaternions(L.fromQ, applyWalkView(walkTmp.q), e);
+    if (L.t >= 1) walk.landing = null;
+    fitWalkNear();
+    return true;
+  }
+  const k = (code) => (flyKeys.has(code) ? 1 : 0);
+  // km/h → km/s, stretched like the walker: the pace as it feels, the ground covered is walkStretch() times as much
+  const pace = (Number($('vcWalkSpeed').value) / 3600) * (k('ShiftLeft') || k('ShiftRight') ? WALK.run : 1) * walkStretch();
+  const f = 1 - Math.exp(-WALK.response * dt);
+  // With the mouse button held the mouse turns and looks (see mouseLook), so the arrow keys walk and strafe like W, A, S and D
+  const arrows = mouseLook() ? 1 : 0, clamp1 = (v) => Math.max(-1, Math.min(1, v));
+  walk.pace += (clamp1(k('KeyW') - k('KeyS') + arrows * (k('ArrowUp') - k('ArrowDown'))) * pace - walk.pace) * f;
+  walk.side += (clamp1(k('KeyD') - k('KeyA') + arrows * (k('ArrowRight') - k('ArrowLeft'))) * pace - walk.side) * f;
+  walk.turn += ((1 - arrows) * (k('ArrowLeft') - k('ArrowRight')) * WALK.turnRate - walk.turn) * f;
+  walk.look += ((1 - arrows) * (k('ArrowUp') - k('ArrowDown')) * WALK.lookRate - walk.look) * f;
+  for (const key of ['pace', 'side']) if (Math.abs(walk[key]) < pace * 1e-3) walk[key] = 0;
+  for (const key of ['turn', 'look']) if (Math.abs(walk[key]) < 1e-4) walk[key] = 0;
+  const levelling = k('KeyR') && walk.pitch !== 0;
+  // Standing still too: not at eye height any more when the vertical scale (which the eyes are stretched with) or
+  // the Height changed, so rise or sink to it
+  const eyeNow = altitudeOf(camera.position) - groundUnder(camera.position);
+  if (Math.abs(eyeNow - walkEye()) > walkEye() * 0.01) walk.falling = true;
+  if (!walkMoving() && !levelling) return false;
+
+  const up = upAt(camera.position, walkTmp.up);
+  if (walk.turn) walk.fwd.applyAxisAngle(up, walk.turn * dt);
+  walk.pitch = THREE.MathUtils.clamp(walk.pitch + walk.look * dt, -WALK.maxPitch, WALK.maxPitch);
+  if (levelling) {
+    walk.pitch *= Math.exp(-4 * dt);
+    if (Math.abs(walk.pitch) < 1e-3) walk.pitch = 0;
+  }
+  const right = walkTmp.right.crossVectors(walk.fwd, up);
+  p.copy(camera.position).addScaledVector(walk.fwd, walk.pace * dt).addScaledVector(right, walk.side * dt);
+  // At eye height above the ground: rising or sinking smoothly to a new height (Height), or with the ground
+  const target = groundUnder(p) + walkEye(), now = altitudeOf(p);
+  const h = Math.max(target + (now - target) * Math.exp(-WALK.fallRate * dt), target - walkEye() * 0.5); // never into the ground
+  walk.falling = Math.abs(h - target) > walkEye() * 0.01;
+  camera.position.copy(setAltitude(p, walk.falling ? h : target));
+  levelHeading();
+  applyWalkView();
+  fitWalkNear();
+  return true;
+}
+
+// The near plane for the flat scene (on the globe fitClipPlanes takes walkNear into account)
+function fitWalkNear() {
+  if (globe) return;
+  const near = Math.min(fitNear || camera.near, walkNear());
+  if (Math.abs(camera.near - near) > near * 0.05) {
+    camera.near = near;
+    camera.updateProjectionMatrix();
+  }
+}
+
+// Looking around with the mouse while walking, as in a video game: while the left button is held the mouse is
+// captured (the cursor goes, and the mouse has no edges to stop at), and moving it turns you and looks up and
+// down, while the keys walk and strafe. Letting go gives the mouse back. Where the mouse cannot be captured,
+// dragging looks around instead: the view follows the mouse, as in a panorama.
+// With the right button held you drag the scene, as in Look around: the view follows the mouse, as in a panorama,
+// and the cursor stays.
+const mouseLook = () => walk.active && document.pointerLockElement === canvas;
+const freeMouse = () => { if (document.pointerLockElement === canvas) document.exitPointerLock(); };
+function turnWalkView(yaw, pitch) {
+  walk.fwd.applyAxisAngle(upAt(camera.position, walkTmp.up), yaw);
+  walk.pitch = THREE.MathUtils.clamp(walk.pitch + pitch, -WALK.maxPitch, WALK.maxPitch);
+  if (!walk.landing) applyWalkView();
+  requestRender();
+}
+canvas.addEventListener('pointerdown', (e) => {
+  if (!walk.active || mouseLook()) return;
+  if (e.button === 2) { // drags the scene
+    walk.drag = { x: e.clientX, y: e.clientY };
+    try { canvas.setPointerCapture(e.pointerId); } catch { /* e.g. a synthetic event */ }
+    return;
+  }
+  if (e.button !== 0) return;
+  walk.held = true;
+  walk.drag = { x: e.clientX, y: e.clientY }; // until the mouse is captured, or when it cannot be
+  canvas.setPointerCapture(e.pointerId);
+  try { Promise.resolve(canvas.requestPointerLock()).catch(() => {}); } catch { /* not possible here: dragging it is */ }
+});
+canvas.addEventListener('pointermove', (e) => {
+  if (mouseLook()) {
+    turnWalkView(-e.movementX * WALK.mouseRate, -e.movementY * WALK.mouseRate); // the view goes where the mouse goes
+  } else if (walk.drag) {
+    const dx = e.clientX - walk.drag.x, dy = e.clientY - walk.drag.y;
+    walk.drag.x = e.clientX;
+    walk.drag.y = e.clientY;
+    turnWalkView(dx * WALK.dragRate, dy * WALK.dragRate);
+  }
+});
+for (const type of ['pointerup', 'pointercancel']) {
+  canvas.addEventListener(type, () => {
+    walk.drag = null;
+    walk.held = false;
+    freeMouse();
+  });
+}
+window.addEventListener('blur', () => { walk.held = false; freeMouse(); });
+document.addEventListener('pointerlockchange', () => {
+  walk.drag = null;
+  if (!walk.held) freeMouse(); // captured only after the button was let go
+  if (walk.active) showKeysHint();
+});
+
+// The key help at the bottom of the view: for flying, or for walking
+const FLY_HINT = $('keysHint').innerHTML;
+const WALK_HINT = 'Walk: <kbd>W</kbd><kbd>S</kbd> forward/back · <kbd>A</kbd><kbd>D</kbd> strafe · <kbd>←</kbd><kbd>→</kbd> turn · ' +
+  '<kbd>↑</kbd><kbd>↓</kbd> look up/down · <kbd>R</kbd> look ahead · <kbd>Shift</kbd> 3× pace · <kbd>Space</kbd> stop · ' +
+  '<kbd>Esc</kbd> stop walking · hold the mouse button: look around · right drag: drag the scene';
+const WALK_MOUSE_HINT = 'Walk, mouse button held: move the mouse to look around · <kbd>W</kbd><kbd>S</kbd> or <kbd>↑</kbd><kbd>↓</kbd> forward/back · ' +
+  '<kbd>A</kbd><kbd>D</kbd> or <kbd>←</kbd><kbd>→</kbd> strafe · <kbd>Shift</kbd> 3× pace · <kbd>Space</kbd> stop';
+const LOOK_HINT = 'Look around: drag to look · right drag: move · wheel: forward/back · <kbd>Shift</kbd> down to the ground · ' +
+  '<kbd>Space</kbd> up · <kbd>W</kbd><kbd>S</kbd> and the arrow keys: fly';
+const ORBIT_HINT = 'Orbit: drag to turn · wheel: zoom · <kbd>Shift</kbd> down to the ground · <kbd>Space</kbd> up · ' +
+  '<kbd>W</kbd><kbd>S</kbd> and the arrow keys: fly';
+const showKeysHint = () => {
+  $('keysHint').innerHTML = walk.active ? (mouseLook() ? WALK_MOUSE_HINT : WALK_HINT) : look.active ? LOOK_HINT : flight.active || tour.active ? FLY_HINT : ORBIT_HINT;
+};
+
+// Position, height, speed and heading while flying (or walking), at the bottom right of the view
 let flightInfoAt = 0, flightIdleSince = 0;
 function updateFlightInfo(now) {
   const el = $('flightInfo');
   const moving = flight.active && (flyKeys.size > 0 || flightMoving());
   if (moving) flightIdleSince = 0;
   else if (!flightIdleSince) flightIdleSince = now;
-  const show = !!state.geo && (moving || now - flightIdleSince < 1500);
+  const show = !!state.geo && (walk.active || moving || now - flightIdleSince < 1500); // always while walking
   el.classList.toggle('visible', show);
   if (!show || now - flightInfoAt < 100) return; // about ten updates a second is plenty
   flightInfoAt = now;
@@ -813,6 +2105,23 @@ function updateFlightInfo(now) {
     const x = lon0 + p.x / kx, y = lat0 + p.y / ky; // grid coordinates: lon/lat, or rotated on a native grid
     [lon, lat] = g.proj ? g.proj.toGeo(x, y) : [x, y];
     z = p.z / vscale();
+  }
+  if (walk.active) {
+    const fwd = walk.fwd;
+    let heading = (THREE.MathUtils.radToDeg(Math.atan2(fwd.x, fwd.y)) + 360) % 360;
+    if (globe) {
+      // On the globe against true north: the direction to a point a little further north
+      const ahead = walkTmp.right.copy(p).addScaledVector(fwd, 1), a = globe.unplace(ahead.x, ahead.y, ahead.z);
+      const dLat = a.lat - lat, dLon = ((a.lon - lon + 540) % 360 - 180) * Math.cos((lat * Math.PI) / 180);
+      heading = (THREE.MathUtils.radToDeg(Math.atan2(dLon, dLat)) + 360) % 360;
+    }
+    const kmh = Math.hypot(walk.pace, walk.side) * 3600, felt = kmh / walkStretch(); // over the map, and as it feels
+    const above = (altitudeOf(p) - groundUnder(p)) / (KM_SCALE * (globe ? globe.vscale : vscale())); // km
+    el.innerHTML = `${fmt(Math.abs(lat), 3)}°${lat >= 0 ? 'N' : 'S'} ${fmt(Math.abs(lon), 3)}°${lon >= 0 ? 'E' : 'W'}` +
+      `${walk.landing || Math.abs(above - eyeKm()) > eyeKm() * 0.2 ? ` · ${above >= 1 ? `${fmt(above, 1)} km` : `${fmt(above * 1000, 0)} m`} up` : ' · on foot'}<br>` +
+      `<b>${fmtPace(felt)}</b>${kmh > 0 ? ` (${fmtPace(kmh)} over the map)` : ''}${walk.pace < 0 ? ' backwards' : ''} · heading ${fmt(heading, 0)}°${g.proj && !globe ? ' (grid)' : ''}<br>` +
+      `looking ${fmt(Math.abs(THREE.MathUtils.radToDeg(walk.pitch)), 0)}° ${walk.pitch >= 0 ? 'up' : 'down'}`;
+    return;
   }
   let height;
   if (g.vkind === 'pressure' || g.vkind === 'height' || (g.vmode === 'pressure' && g.data[g.pressureParam])) height = `${fmt(z / KM_SCALE, 2)} km`;
@@ -831,8 +2140,174 @@ function updateFlightInfo(now) {
   const bank = THREE.MathUtils.radToDeg(Math.atan2(-right.dot(up), bodyUp.dot(up)));
   const speed = flight.speed; // scene units are km horizontally
   el.innerHTML = `${fmt(Math.abs(lat), 3)}°${lat >= 0 ? 'N' : 'S'} ${fmt(Math.abs(lon), 3)}°${lon >= 0 ? 'E' : 'W'} · ${height}<br>` +
-    `speed <b>${fmt(Math.abs(speed), Math.abs(speed) < 10 ? 2 : 1)} km/s</b>${speed < 0 ? ' backwards' : ''} · heading ${fmt(heading, 0)}°${g.proj ? ' (grid)' : ''}<br>` +
+    `speed <b>${fmtPace(Math.abs(speed) * 3600)}</b>${speed < 0 ? ' backwards' : ''} · heading ${fmt(heading, 0)}°${g.proj ? ' (grid)' : ''}<br>` +
     `pitch ${fmt(pitch, 0)}° · bank ${fmt(bank, 0)}°${Math.abs(bank) > 90 ? ' (upside down)' : ''}`;
+}
+
+// ---------------------------------------------------------------- minimap
+// A small map in the view while walking or flying (Appearance → Minimap): the data area as a rectangle, coastlines
+// and borders, the KNMI and other weather services, where you are and which way you look, and what you can see: a wedge as wide as the view,
+// as long as the visibility when one is set (otherwise a third of the area, fading out). In the scene's flat x and
+// y (km over the map, also on the globe). The map itself is drawn once per area, the rest when you move.
+const minimap = { base: null, for: null, key: '', at: 0, toPx: null, scale: 1 };
+// Weather services on the minimap, as points of reference: the KNMI (which also stands in the scene, see knmiTower),
+// the Finnish and the Norwegian meteorological institutes, and the three sites of ECMWF. left: the name to the left
+// of its dot, above: over it (where others are close by)
+const MET_OFFICES = [
+  { name: 'KNMI', lon: 5.1783, lat: 52.1017, above: true }, // De Bilt
+  { name: 'FMI', lon: 24.9612, lat: 60.2037 }, // Helsinki, Kumpula
+  { name: 'MET Norway', lon: 10.72, lat: 59.9423 }, // Oslo, Blindern
+  { name: 'ECMWF', lon: -0.9508, lat: 51.4194, left: true }, // Reading, Shinfield Park
+  { name: 'ECMWF', lon: 7.138, lat: 50.7036 }, // Bonn
+  { name: 'ECMWF', lon: 11.3594, lat: 44.5206 }, // Bologna, Tecnopolo
+];
+const MINIMAP_WIDTH = 210;
+const minimapShown = () => $('minimapOn').checked && !!state.geo && !!state.grid && (walk.active || flight.active || layersLifted);
+// The flat scene x, y of a scene point (on the globe from where it is on the Earth)
+function flatXY(p) {
+  if (!globe) return [p.x, p.y];
+  const u = globe.unplace(p.x, p.y, p.z);
+  return [u.x, u.y];
+}
+
+function minimapBase() {
+  const { px, py, lon0, lat0, kx, ky } = state.geo, proj = state.grid.proj;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  if (minimap.base && minimap.for?.geo === state.geo && minimap.for.borders === state.borders && minimap.for.dpr === dpr) return minimap.base;
+  const w = px.at(-1) - px[0], h = py.at(-1) - py[0], margin = Math.max(w, h) * 0.07;
+  const W = MINIMAP_WIDTH, H = Math.round(THREE.MathUtils.clamp((W * (h + 2 * margin)) / (w + 2 * margin), 110, 280));
+  const scale = Math.min(W / (w + 2 * margin), H / (h + 2 * margin));
+  const cx = (px[0] + px.at(-1)) / 2, cy = (py[0] + py.at(-1)) / 2;
+  const toPx = (x, y) => [W / 2 + (x - cx) * scale, H / 2 - (y - cy) * scale];
+  const base = document.createElement('canvas');
+  base.width = Math.round(W * dpr);
+  base.height = Math.round(H * dpr);
+  const ctx = base.getContext('2d');
+  ctx.scale(dpr, dpr);
+  ctx.fillStyle = 'rgba(14, 20, 28, 0.82)';
+  ctx.fillRect(0, 0, W, H);
+  // The data area
+  const [x0, y0] = toPx(px[0], py.at(-1)), [x1, y1] = toPx(px.at(-1), py[0]);
+  ctx.fillStyle = 'rgba(125, 160, 195, 0.16)';
+  ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+  // Coastlines and borders
+  if (state.borders) {
+    ctx.strokeStyle = 'rgba(200, 211, 222, 0.5)';
+    ctx.lineWidth = 0.6;
+    ctx.beginPath();
+    for (const line of gridBorders(proj)) {
+      let pen = false, last = 0;
+      for (const [gx, gy] of line) {
+        const jump = proj?.degrees !== false && pen && Math.abs(gx - last) > 180; // across the (rotated) date line
+        last = gx;
+        const [X, Y] = toPx((gx - lon0) * kx, (gy - lat0) * ky);
+        if (X < -W || X > 2 * W || Y < -H || Y > 2 * H) { pen = false; continue; } // far outside the map
+        if (pen && !jump) ctx.lineTo(X, Y);
+        else ctx.moveTo(X, Y);
+        pen = true;
+      }
+    }
+    ctx.stroke();
+  }
+  ctx.strokeStyle = 'rgba(170, 195, 220, 0.9)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+  // The weather services
+  ctx.font = '9.5px system-ui, sans-serif';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#ffcf70';
+  for (const { name, lon, lat, left, above } of MET_OFFICES) {
+    const [gx, gy] = proj ? proj.toRot(lon, lat) : [lon, lat];
+    const [bx, by] = toPx((gx - lon0) * kx, (gy - lat0) * ky);
+    if (bx < 0 || bx > W || by < 0 || by > H) continue;
+    ctx.beginPath();
+    ctx.arc(bx, by, 2.2, 0, 2 * Math.PI);
+    ctx.fill();
+    ctx.textAlign = above ? 'center' : left ? 'right' : 'left';
+    ctx.fillText(name, above ? bx : bx + (left ? -4.5 : 4.5), above ? by - 8 : by);
+  }
+  ctx.textAlign = 'left';
+  // A scale: a round length of about a quarter of the map
+  const km = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000].findLast((v) => v * scale <= W * 0.3) ?? 1;
+  ctx.strokeStyle = ctx.fillStyle = 'rgba(200, 211, 222, 0.85)';
+  ctx.beginPath();
+  ctx.moveTo(8, H - 8);
+  ctx.lineTo(8 + km * scale, H - 8);
+  ctx.stroke();
+  ctx.fillText(`${km} km`, 8, H - 15);
+  Object.assign(minimap, { base, for: { geo: state.geo, borders: state.borders, dpr }, toPx, scale, W, H, dpr, key: '' });
+  return base;
+}
+
+function updateMinimap(now) {
+  const canvas = $('minimap'), shown = minimapShown();
+  if (canvas.hidden === shown) canvas.hidden = !shown;
+  if (!shown || now - minimap.at < 80) return; // about twelve times a second is plenty
+  // Where you are and which way you look, over the map
+  const [x, y] = flatXY(camera.position);
+  const ahead = (v) => {
+    const [ax, ay] = flatXY(walkTmp.o.copy(camera.position).addScaledVector(v, globe ? 5 : 1));
+    return [ax - x, ay - y];
+  };
+  let [dx, dy] = ahead(walkTmp.dir.set(0, 0, -1).applyQuaternion(camera.quaternion));
+  if (Math.hypot(dx, dy) < (globe ? 0.5 : 0.1)) [dx, dy] = ahead(walkTmp.dir.set(0, 1, 0).applyQuaternion(camera.quaternion)); // looking straight down or up
+  const heading = Math.atan2(dx, dy); // clockwise from the map's up
+  const visibility = walkVisibility();
+  const key = `${x.toFixed(2)},${y.toFixed(2)},${heading.toFixed(3)},${visibility},${camera.aspect.toFixed(3)}`;
+  const base = minimapBase();
+  if (key === minimap.key) return;
+  minimap.key = key;
+  minimap.at = now;
+  const { W, H, dpr, toPx, scale } = minimap;
+  if (canvas.width !== base.width || canvas.height !== base.height) {
+    canvas.width = base.width;
+    canvas.height = base.height;
+    canvas.style.width = `${W}px`;
+    canvas.style.height = `${H}px`;
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(base, 0, 0);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  // You, kept within the map when you are beyond its edge
+  let [X, Y] = toPx(x, y);
+  X = THREE.MathUtils.clamp(X, 6, W - 6);
+  Y = THREE.MathUtils.clamp(Y, 6, H - 6);
+  // What you can see: as wide as the view; as far as the visibility, or without one a third of the area, fading out
+  const half = Math.atan(Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * camera.aspect);
+  const r = Math.max((visibility > 0 ? visibility : state.geo.ext / 3) * scale, 14);
+  const angle = Math.atan2(-Math.cos(heading), Math.sin(heading)); // on the canvas, where y is down
+  const glow = ctx.createRadialGradient(X, Y, 0, X, Y, r);
+  glow.addColorStop(0, 'rgba(255, 224, 130, 0.6)');
+  glow.addColorStop(1, `rgba(255, 224, 130, ${visibility > 0 ? 0.22 : 0})`);
+  ctx.fillStyle = glow;
+  ctx.beginPath();
+  ctx.moveTo(X, Y);
+  ctx.arc(X, Y, r, angle - half, angle + half);
+  ctx.closePath();
+  ctx.fill();
+  if (visibility > 0) {
+    ctx.strokeStyle = 'rgba(255, 224, 130, 0.7)';
+    ctx.lineWidth = 0.8;
+    ctx.stroke();
+  }
+  // And you: an arrowhead along your heading
+  ctx.save();
+  ctx.translate(X, Y);
+  ctx.rotate(heading);
+  ctx.fillStyle = '#ffffff';
+  ctx.strokeStyle = 'rgba(10, 14, 20, 0.9)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(0, -6);
+  ctx.lineTo(4, 4.5);
+  ctx.lineTo(0, 2.2);
+  ctx.lineTo(-4, 4.5);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
 }
 
 // On the globe the camera can go from near the data to far out in space: the far plane must stay beyond the
@@ -840,7 +2315,8 @@ function updateFlightInfo(now) {
 function fitClipPlanes() {
   const toCentre = camera.position.distanceTo(skyTmp.centre.fromArray(globe.centre));
   const far = toCentre + EARTH_RADIUS * 1.5;
-  const near = Math.max(1, Math.min(far / 2000, Math.max(toCentre - EARTH_RADIUS * 1.2, 0) * 0.02 + 2));
+  let near = Math.max(1, Math.min(far / 2000, Math.max(toCentre - EARTH_RADIUS * 1.2, 0) * 0.02 + 2));
+  near = Math.min(near, walkNear()); // the ground at the feet, when the camera is low
   if (Math.abs(camera.far - far) > far * 0.01 || Math.abs(camera.near - near) > near * 0.05) {
     camera.far = far;
     camera.near = near;
@@ -851,22 +2327,51 @@ function fitClipPlanes() {
 // On the globe the sky's horizon follows the local vertical at the camera, and fades to black space with stars all
 // around as the camera gets far above the Earth. Flat: the horizon is horizontal, as before. The stars, sun and
 // moon are not turned with it (they are in the scene's frame); they are hidden below the local horizon.
+// The radius of the sky, stars, sun and moon around the camera: just inside the far plane. While walking the near
+// plane is so close (centimetres, for the ground at the feet) that just inside the far plane rounds to beyond it in
+// places, and parts of the sky are cut away: then 1000 near planes out. They are drawn first and do not hide
+// anything by depth, so how far out they are does not matter for what covers them (on the globe from afar it does:
+// the Earth hides the sun and moon there, so the overview keeps them at the far plane).
+const skyRadius = (f) => (layersLifted || !globe ? Math.min(camera.far * f, camera.near * 1000 * f) : camera.far * f);
+
+// The near plane of the flat view (not walking: see fitWalkNear): as fitCamera set it, or closer when the camera is
+// close to the orbit point or the ground, so small things there, like the KNMI, are not cut away when zoomed in
+let fitNear = 0;
+function fitFlatNear() {
+  if (globe || walk.active || !state.geo || !fitNear) return;
+  const toTarget = camera.position.distanceTo(controls.target);
+  const aboveGround = Math.max(camera.position.z - groundUnder(camera.position), 0);
+  const near = Math.min(fitNear, Math.max(Math.min(toTarget / 300, aboveGround / 2), fitNear / 5000));
+  if (Math.abs(camera.near - near) > near * 0.05) {
+    camera.near = near;
+    camera.updateProjectionMatrix();
+  }
+}
 const skyTmp = { up: new THREE.Vector3(), z: new THREE.Vector3(0, 0, 1), q: new THREE.Quaternion(), sun: new THREE.Vector3(), centre: new THREE.Vector3(), p: new THREE.Vector3() };
 function updateSkyObjects() {
   const u = skyDomeMaterial.uniforms;
   let space = 0;
   if (globe) {
     skyTmp.up.copy(camera.position).sub(skyTmp.centre.fromArray(globe.centre));
-    const altitude = skyTmp.up.length() - EARTH_RADIUS;
-    space = THREE.MathUtils.smoothstep(altitude, EARTH_RADIUS * 0.05, EARTH_RADIUS * 0.6);
+    // Black space from where it is in reality: the sky fades out between 20 and 100 km above the ground, in real
+    // km (heights in the scene are stretched: KM_SCALE units per km, times the vertical scale)
+    const ground = EARTH_RADIUS + (state.geo?.zmin ?? 0) * globe.vscale;
+    const altitude = skyTmp.up.length() - ground;
+    // The sky reaches down to where the globe's horizon is, lower the higher the camera: the horizon of the Earth
+    // around the data, which lies a little below the map under the data (see groundUnder)
+    const earth = EARTH_RADIUS + ((state.geo?.zmin ?? 0) - (state.geo ? layerSize() * 0.006 : 0)) * globe.vscale;
+    const cosDip = Math.min(1, earth / Math.max(skyTmp.up.length(), 1e-6));
+    u.dip.value.set(cosDip, Math.sqrt(1 - cosDip * cosDip));
+    space = THREE.MathUtils.smoothstep(altitude / (KM_SCALE * globe.vscale), 20, 100);
     skyTmp.up.normalize();
   } else {
     skyTmp.up.set(0, 0, 1);
+    u.dip.value.set(1, 0);
   }
   const up = skyTmp.up;
   if (skyGroup.visible) {
     skyGroup.position.copy(camera.position); // centred on the camera: infinitely far away
-    skyGroup.scale.setScalar(camera.far * 0.9); // inside the far plane
+    skyGroup.scale.setScalar(skyRadius(0.9)); // inside the far plane
     skyGroup.quaternion.setFromUnitVectors(skyTmp.z, up);
     u.space.value = space;
     // The sun direction in the sky's own (rotated) coordinates
@@ -874,7 +2379,7 @@ function updateSkyObjects() {
   }
   if (celestialGroup.visible) {
     celestialGroup.position.copy(camera.position);
-    celestialGroup.scale.setScalar(camera.far * 0.99); // just inside the far plane, behind everything else
+    celestialGroup.scale.setScalar(skyRadius(0.99)); // just inside the far plane, behind everything else
     starUniforms.up.value.copy(up);
     starUniforms.space.value = space;
     starUniforms.pixelRatio.value = renderer.getPixelRatio();
@@ -883,16 +2388,22 @@ function updateSkyObjects() {
     for (const label of starNameLabels) {
       const above = label.position.dot(up) > 0;
       label.visible = names && fade > 0.15 && (above || space > 0.5);
-      label.material.opacity = 0.8 * fade;
+      label.material.opacity = 0.8 * fade * hazeClear(label.position.dot(up) / 0.98); // 0.98: how far out the stars are
     }
   }
   if (sunGroup.visible) {
     sunGroup.position.copy(camera.position);
-    sunGroup.scale.setScalar(camera.far * 0.97);
+    sunGroup.scale.setScalar(skyRadius(0.97));
     // Below the local horizon the sun and moon are hidden, except far out in space (there the globe hides them)
     const disc = sunGroup.children[0];
     if (sunState.dir) disc.visible = space > 0.5 || sunState.dir.dot(up) > -0.06;
     if (moonState.dir) moon.visible = space > 0.5 || moonState.dir.dot(up) > -0.02;
+    // Through haze the sun is dimmer and redder (the low sun most), the moon dimmer
+    const sunClear = sunState.dir ? hazeClear(sunState.dir.dot(up)) : 1;
+    disc.material.opacity = sunClear;
+    disc.material.color.setRGB(1, 0.5 + 0.5 * sunClear, 0.25 + 0.75 * sunClear);
+    if (realLight.on) disc.material.color.multiply(realLight.sun); // and redder the lower it is
+    moonMaterial.uniforms.clear.value = moonState.dir ? hazeClear(moonState.dir.dot(up)) : 1;
     moonMaterial.uniforms.night.value = Math.max(space, starUniforms.fade.value);
   }
 }
@@ -953,18 +2464,29 @@ renderer.setAnimationLoop((now) => {
   updateFps(frameStart);
   const dt = Math.min(flyClock.getDelta(), 0.1); // capped, so a stalled frame does not jump far
   fly(dt);
+  const walking = walkStep(dt);
   const touring = updateTour(dt);
-  const cameraMoved = flight.active ? false : controls.update(); // while flying the plane has the camera
+  // While flying or walking the keys have the camera, while looking around the mouse without the orbit controls
+  const lifted = orbitLift(dt);
+  const cameraMoved = (flight.active || walk.active || look.active || tour.plane ? false : controls.update()) || lifted;
+  if (!flight.active && !walk.active) keepAboveGround();
   updateFlightInfo(now);
+  updateMinimap(now);
+  syncMoveMode();
   streamlines.update(dt);
   const skyMoving = advanceSkyClock(now);
   const flying = flight.active && (flyKeys.size > 0 || flightMoving());
-  if (!(cameraMoved || touring || flying || skyMoving || streamlines.object.visible || pickPending || renderFrames > 0)) return;
+  if (cameraMoved || touring || flying || walking) movingFrame(now);
+  else stillFrame();
+  if (!(cameraMoved || touring || flying || walking || skyMoving || streamlines.object.visible || pickPending || renderFrames > 0)) return;
   if (renderFrames > 0) renderFrames--;
   if (globe) fitClipPlanes();
+  else fitFlatNear();
+  updateRealLight(); // before the haze and the sky, which take their colours from it
+  updateHaze(); // before the sky, which is seen through it
   updateSkyObjects();
-  updateHaze();
   if (state.volume && volumeGroup.visible) updateVolumeCamera(state.volume.mesh, camera);
+  updateLayerCameras();
   if (pickPending) {
     pickPending = false;
     pick();
@@ -1010,7 +2532,7 @@ function option(value, text) {
   return o;
 }
 
-const vscale = () => 10 ** Number($('vscale').value);
+const vscale = () => Number($('vscale').value) || 1; // ×1 … ×10, ×15 or ×20 (Vertical scale)
 
 function paramUnit(id) {
   const u = state.collection?.parameter_names?.[id]?.unit?.symbol;
@@ -1078,10 +2600,12 @@ async function loadCollection(collectionUrl, prefer = {}) {
     const unit = paramUnit(wind.speed);
     sel.append(option(WIND_OPTION, `Wind: speed + direction, with streamlines${unit ? ` [${unit}]` : ''}`));
   }
+  if (cloudPairOf(state.collection)) sel.append(option(CLOUD_OPTION, 'Clouds: cloud fraction from temperature + dew point [%]'));
+  if (cloudPairOf(state.collection) && wind) sel.append(option(CLOUD_WIND_OPTION, 'Clouds moving with the wind: from temperature + dew point + wind [%]'));
   if (prefer.parameter) {
     // Servers spell the same parameter as wind_speed_ml or wind-speed-ml
     const norm = (id) => id.toLowerCase().replace(/[-_]/g, '');
-    const match = Object.keys(state.collection.parameter_names || {}).find((id) => norm(id) === norm(prefer.parameter));
+    const match = [...sel.options].map((o) => o.value).find((id) => id === prefer.parameter || norm(id) === norm(prefer.parameter));
     if (match) sel.value = match;
   }
 
@@ -1091,7 +2615,7 @@ async function loadCollection(collectionUrl, prefer = {}) {
   csel.append(option('', 'EPSG:4326 (resampled to lon/lat)'));
   if (state.native) {
     const { crs, proj } = state.native;
-    csel.append(option(crs, `${crs}: rotated pole (lon_0 ${proj.lon0}, o_lat_p ${proj.oLatP}), no resampling`));
+    csel.append(option(crs, `${crs}: ${proj.label}, no resampling`));
   }
   // Native grid by default when offered; an explicit EPSG:4326 / CRS84 (or '') keeps lon/lat.
   csel.value = state.native && (prefer.crs == null || prefer.crs === state.native.crs) ? state.native.crs : '';
@@ -1105,6 +2629,7 @@ async function loadCollection(collectionUrl, prefer = {}) {
     for (const id of ['levelFrom', 'levelTo']) {
       $(id).min = Math.min(...vals);
       $(id).max = Math.max(...vals);
+      $(id).step = vals.every(Number.isInteger) ? 1 : 'any'; // heights like 0.125 km
     }
     // Another set of levels (e.g. pressure instead of model levels): select all of them
     if (previousKind !== state.vertical.kind || previousValues !== vals.join()) {
@@ -1191,6 +2716,43 @@ function readBBox() {
 }
 
 // What the scene geometry depends on, apart from the values: when this is unchanged the camera can stay
+// The same area of the same grid, maybe with another horizontal or vertical step: the camera can stay (the levels
+// range does not matter: model levels fill the same box height, other levels are at their own height)
+function sameArea(a, b) {
+  if (a.crs !== b.crs || a.vmode !== b.vmode || a.vkind !== b.vkind) return false;
+  const near = (a0, a1, b0, b1) => {
+    const tol = Math.abs(a1 - a0) * 0.03; // a few cells at another step
+    return Math.abs(a0 - b0) <= tol && Math.abs(a1 - b1) <= tol;
+  };
+  return near(a.lons[0], a.lons.at(-1), b.lons[0], b.lons.at(-1)) && near(a.lats[0], a.lats.at(-1), b.lats[0], b.lats.at(-1));
+}
+
+// Takes note of where the camera and its orbit point are on the Earth (from the scene as it is); the function
+// returned puts them there again in the new scene
+function scenePlaces(geo, oldGlobe) {
+  const points = [camera.position, controls.target];
+  const where = points.map((p) => {
+    if (oldGlobe) return oldGlobe.unplace(p.x, p.y, p.z); // { lon, lat, height (unscaled) }
+    const gx = geo.lon0 + p.x / geo.kx, gy = geo.lat0 + p.y / geo.ky; // grid coordinates
+    return { gx, gy, z: p.z };
+  });
+  return () => {
+    points.forEach((p, n) => {
+      const w = where[n];
+      if (globe) p.fromArray(globe.placeLonLat(w.lon, w.lat, w.height * globe.vscale));
+      else {
+        const { lon0, lat0, kx, ky } = state.geo;
+        p.set((w.gx - lon0) * kx, (w.gy - lat0) * ky, w.z);
+      }
+    });
+    if (walk.active) {
+      levelHeading();
+      walk.falling = true; // onto the ground of the new scene
+    }
+    requestRender();
+  };
+}
+
 const viewKey = (g) => [g.lons[0], g.lons.at(-1), g.lats[0], g.lats.at(-1), g.nx, g.ny, g.levels[0], g.levels.at(-1), g.vmode, g.crs].join();
 
 // The cube request for the panel settings, optionally for another time. Throws on invalid input.
@@ -1199,11 +2761,25 @@ function buildRequest(datetime = $('datetime').value) {
   // Derived wind: speed is the field shown, the direction comes along for the streamlines
   const wind = selection === WIND_OPTION ? windPairOf(state.collection) : null;
   if (selection === WIND_OPTION && !wind) throw new Error('This collection has no wind speed and direction');
-  const param = wind ? wind.speed : selection;
+  // Derived clouds: temperature and dew point are loaded, the cloud fraction computed from them is shown
+  const cloud = isCloudOption(selection) ? cloudPairOf(state.collection) : null;
+  if (isCloudOption(selection) && !cloud) throw new Error('This collection has no air temperature and dew point');
+  // Clouds moving with the wind: the wind comes along, for the in-between frames of an animation
+  const advect = selection === CLOUD_WIND_OPTION ? windPairOf(state.collection) : null;
+  if (selection === CLOUD_WIND_OPTION && !advect) throw new Error('This collection has no wind speed and direction');
+  if (advect) {
+    const unit = paramUnit(advect.speed);
+    advect.toMs = /kn|kt/i.test(unit) ? 0.514444 : /km\s*\/?\s*h/i.test(unit) ? 1 / 3.6 : 1; // m/s per unit of the speed
+  }
+  const param = wind ? wind.speed : cloud ? CLOUD_PARAM : selection;
   const vmode = $('vmode').value;
   const pressureParam = pressureParamOf(state.collection);
   const pressureMode = vmode === 'pressure' && (state.vertical?.kind ?? 'level') === 'level';
-  const params = [param, ...(wind ? [wind.dir] : []), ...(pressureMode && param !== pressureParam ? [pressureParam] : [])];
+  let params = [...(cloud ? [cloud.t, cloud.td] : [param]), ...(wind ? [wind.dir] : []), ...(advect ? [advect.speed, advect.dir] : []), ...(pressureMode && param !== pressureParam ? [pressureParam] : [])];
+  // The parameters of the extra layers (see Extra layers) come along, when they are of this collection
+  for (const layer of state.layers) {
+    if (state.collection?.parameter_names?.[layer.param] && !params.includes(layer.param)) params = [...params, layer.param];
+  }
   const crs = $('gridCrs').value;
   const proj = crs && state.native?.crs === crs ? state.native.proj : null;
   const levelFrom = Number($('levelFrom').value), levelTo = Number($('levelTo').value);
@@ -1230,11 +2806,13 @@ function buildRequest(datetime = $('datetime').value) {
     levelsPerRequest: Number($('levelsPerRequest').value) || 5,
     stride,
     concurrency: Number($('concurrency').value) || 6,
-    angleParams: wind ? [wind.dir] : [], // averaged as unit vectors with a horizontal step
+    angleParams: wind ? [wind.dir] : advect ? [advect.dir] : [], // averaged as unit vectors with a horizontal step
+    // computed after loading (and averaging): °C, or K when the server says so (null: guessed from the values)
+    derive: cloud ? { rh: { ...cloud, out: CLOUD_RH_PARAM, kelvin: { K: true, '°C': false }[paramUnit(cloud.t)] ?? null } } : undefined,
     resolution: serverResolution() ?? nativeResolution(proj, bbox, stride),
   };
   const vkind = vertical.kind, vmodeUsed = vkind === 'level' ? vmode : 'level';
-  const meta = { param, selection, wind, vmode: vmodeUsed, vkind, pressureParam, crs, proj, unit: paramUnit(param), datetime, instance: opts.instance };
+  const meta = { param, selection, wind, cloud, advect, vmode: vmodeUsed, vkind, vkm: vertical.km, pressureParam, crs, proj, unit: cloud ? '%' : paramUnit(param), datetime, instance: opts.instance };
   return { opts, meta, key: JSON.stringify([opts.collectionUrl, opts.instance, datetime, opts.bbox, opts.crs, levels, params, opts.stride, opts.resolution, vmodeUsed]) };
 }
 
@@ -1262,7 +2840,7 @@ function nativeResolution(proj, bbox, stride) {
 }
 
 // Loaded cubes, so animating or stepping back to a time does not load it again. Oldest used are dropped first.
-const FRAME_CACHE_BYTES = 1024 * 1024 * 1024;
+const FRAME_CACHE_BYTES = 3 * 1024 * 1024 * 1024;
 const frameCache = new Map(); // key → grid, in order of use
 const framesLoading = new Map(); // key → promise of grid
 let frameCacheBytes = 0;
@@ -1328,7 +2906,9 @@ function updateLocalCacheInfo(delay = 300) {
       const { count, bytes, keys } = await frameStoreUsage();
       storedKeys = keys;
       updateLoadBlocks();
-      $('localCacheInfo').textContent = count ? `${count} time${count > 1 ? 's' : ''}, ${fmtBytes(bytes)}` : 'empty';
+      const limit = localCacheLimit(), allowed = limit > 0 ? await storeLimit(limit) : limit;
+      $('localCacheInfo').textContent = (count ? `${count} time${count > 1 ? 's' : ''}, ${fmtBytes(bytes)}` : 'empty') +
+        (allowed < limit ? ` (the browser allows up to ${fmtBytes(allowed)})` : '');
     } catch {
       $('localCacheInfo').textContent = 'not available';
     }
@@ -1627,6 +3207,7 @@ function fetchFrame({ opts, meta, key }, { signal, onProgress, onUrl } = {}) {
   const promise = loadCubeOffThread(opts, { signal, onProgress: progress, onUrl, key })
     .then((grid) => {
       Object.assign(grid, meta);
+      ensureCloud(grid); // before it is counted in the memory used
       cacheFrame(key, grid);
       return grid;
     })
@@ -1643,14 +3224,35 @@ function fetchFrame({ opts, meta, key }, { signal, onProgress, onUrl } = {}) {
   return promise;
 }
 
+// The cloud fraction of a grid with the derived clouds, for the critical relative humidity of the view bar: computed
+// from its relative humidity when it has none yet or one for another value. A new array, so the range and the
+// isosurfaces are computed again.
+const cloudRhCritical = () => Number($('vcCloudRh').value);
+function ensureCloud(g) {
+  const rh = g?.cloud && g.data[CLOUD_RH_PARAM];
+  if (!rh || (g.cloudRh === cloudRhCritical() && g.data[CLOUD_PARAM])) return g;
+  g.data[CLOUD_PARAM] = cloudFromHumidity(rh, cloudRhCritical());
+  g.cloudRh = cloudRhCritical();
+  delete g.uid; // a new field for the isosurface worker
+  delete g.rangeOf; // and its own range
+  return g;
+}
+
 function showGrid(grid) {
+  ensureCloud(grid);
   requestRender();
   queueMicrotask(() => updateSun({ hud: !grid.shownTime })); // the sun follows the shown time; the HUD the loaded one
-  // Keep the camera when only the time or parameter changed; fit it again for a new area, grid or levels
-  const refit = !state.grid || viewKey(state.grid) !== viewKey(grid);
+  // Keep the camera when only the time or parameter changed, and in the same place on the Earth (walking, flying or
+  // orbiting) when only the resolution changed (a horizontal or vertical step: the scene's origin moves a little);
+  // fit it again for a new area
+  const old = state.grid, oldGeo = state.geo, oldGlobe = globe;
+  const refit = !old || !sameArea(old, grid);
+  const moved = !refit && viewKey(old) !== viewKey(grid);
+  const keep = moved ? scenePlaces(oldGeo, oldGlobe) : null;
   state.grid = grid;
   rebuildAll();
   if (refit) fitCamera();
+  else if (keep) keep();
   updateLoadBlocks(); // the frame around the shown time
 }
 
@@ -1768,11 +3370,13 @@ const sameShape = (a, b) => a && b && a.nx === b.nx && a.ny === b.ny && a.nz ===
 const tweenBuffers = [{}, {}];
 let tweenTurn = 0;
 function interpolateGrid(a, b, f, time) {
+  ensureCloud(a);
+  ensureCloud(b);
   const data = {}, buffers = tweenBuffers[(tweenTurn ^= 1)];
   for (const [p, B] of Object.entries(b.data)) {
     const A = a.data[p];
     const out = buffers[p]?.length === B.length ? buffers[p] : (buffers[p] = new Float32Array(B.length));
-    if (p === b.wind?.dir) {
+    if (p === b.wind?.dir || p === b.advect?.dir) {
       for (let n = 0; n < B.length; n++) {
         const d = ((B[n] - A[n] + 540) % 360) - 180;
         const v = (A[n] + f * d + 360) % 360;
@@ -1928,7 +3532,7 @@ async function startAnimation() {
 // 1234 → 1234, 45678 → 45.7 k, 1234567 → 1.23 M
 const fmtCount = (n) => (n >= 1e6 ? `${(n / 1e6).toPrecision(3)} M` : n >= 1e4 ? `${(n / 1e3).toPrecision(3)} k` : `${n ?? 0}`);
 
-const fmtBytes = (b) => (b >= 1048576 ? `${(b / 1048576).toFixed(1)} MB` : `${Math.round(b / 1024)} KB`);
+const fmtBytes = (b) => (b >= 1073741824 ? `${(b / 1073741824).toFixed(1)} GB` : b >= 1048576 ? `${(b / 1048576).toFixed(1)} MB` : `${Math.round(b / 1024)} KB`);
 
 // Overlay in the 3D view plus the panel progress bar; update() takes loadCube progress events.
 function startLoader(first = { phase: 'waiting' }) {
@@ -2015,7 +3619,9 @@ function computeGeo() {
   if (key && key === geoKey && state.geo) return;
   geoKey = key;
   const lon0 = (lons[0] + lons[nx - 1]) / 2, lat0 = (lats[0] + lats[ny - 1]) / 2;
-  const kx = 111.32 * Math.cos((lat0 * Math.PI) / 180), ky = 110.57;
+  // km per unit of the grid's x and y at its centre: per degree, or per km of a native grid in lengths (whose scale
+  // is only true at its standard parallel)
+  const [kx, ky] = g.proj ? g.proj.kmPerUnit(lon0, lat0) : [111.32 * Math.cos((lat0 * Math.PI) / 180), 110.57];
   const px = Float32Array.from(lons, (l) => (l - lon0) * kx);
   const py = Float32Array.from(lats, (l) => (l - lat0) * ky);
   const ext = Math.max(px[nx - 1] - px[0], py[ny - 1] - py[0]);
@@ -2024,7 +3630,7 @@ function computeGeo() {
   if (g.vkind === 'pressure' || g.vkind === 'height') {
     // Pressure levels at their ISA height, heights above ground at their height
     for (let k = 0; k < nz; k++) {
-      const km = g.vkind === 'pressure' ? isaAltitudeKm(g.levels[k]) : g.levels[k] / 1000;
+      const km = g.vkind === 'pressure' ? isaAltitudeKm(g.levels[k]) : g.levels[k] * (g.vkm ?? 0.001);
       pz.fill(km * KM_SCALE, k * nx * ny, (k + 1) * nx * ny);
     }
   } else if (g.vmode === 'pressure' && g.data[g.pressureParam]) {
@@ -2116,8 +3722,104 @@ function updateSun({ hud = true } = {}) {
   moonState.illuminated = m.illuminated;
   moon.position.copy(moonDir).multiplyScalar(0.95);
   moonMaterial.uniforms.sunDir.value.copy(dir);
+  realLight.key = ''; // the realistic light follows, with the next frame
   requestRender();
   if (hud) updateHud();
+}
+
+// Realistic light (Appearance → Realistic light, with the sun): everything in the light there really is at the
+// shown time, as from where the camera is. The sky gets its twilight colours (see the sky's shader), the clouds the
+// light of the sun and the sky at their height (cloudLight in volume.js; only the derived clouds: other data keeps
+// its colours), the ground, the borders and the haze get dark and take the colour of the light, the stars come out
+// when it is dark enough, and the lights on the KNMI and the isosurfaces follow the sun: warm and weak when it is
+// low, gone when it is down, with a little moonlight at night.
+// The sky and the clouds have a second version of their shader for it (the define REAL_LIGHT), so with the option
+// off they are the shaders they were, and nothing here is done; the rest goes through colours and lights that were
+// there already.
+const realLight = { on: false, key: '', up: new THREE.Vector3(), haze: new THREE.Color(), sun: new THREE.Color(1, 1, 1) };
+const REAL_HAZE = { night: new THREE.Color(0x14181f), dusk: new THREE.Color(0x767d92), warm: new THREE.Color(0xd8b99c) };
+const HEMI_SKY = new THREE.Color(0xdde8ff), HEMI_DUSK = new THREE.Color(0x8fa5e0);
+function setDefine(mat, name, on) {
+  if (!mat || (name in mat.defines) === on) return;
+  if (on) mat.defines[name] = ''; else delete mat.defines[name];
+  mat.needsUpdate = true;
+}
+// The ground's own colours again, times the light on them
+function lightGround() {
+  for (const group of [groundGroup, earthGroup, mapGroup]) {
+    for (const o of group.children) {
+      const mat = o.material;
+      if (!mat?.color || mat.colorWrite === false) continue;
+      mat.userData.own ??= mat.color.clone(); // lines: their colour as made
+      mat.color.copy(mat.userData.own).multiply(groundLight);
+    }
+  }
+  knmiTower.userData.rose.material.color.copy(groundLight);
+}
+function lightGroundLines(light) {
+  if (groundLines.on.value > 0) groundLines.on.value = light;
+  groundLines.light = light;
+}
+// Every frame that is drawn
+function updateRealLight() {
+  const on = $('realLightOn').checked && !!sunState.dir;
+  if (!on && !realLight.on) return;
+  const clouds = (param) => on && param === CLOUD_PARAM;
+  setDefine(skyDomeMaterial, 'REAL_LIGHT', on);
+  setDefine(volumeMaterial, 'REAL_LIGHT', clouds(state.grid?.param));
+  for (const layer of state.layers) setDefine(layer.material, 'REAL_LIGHT', clouds(layer.param));
+  if (!on) {
+    realLight.on = false;
+    realLight.key = '';
+    groundLight.setRGB(1, 1, 1);
+    lightGround();
+    lightGroundLines(1);
+    globeEarthUniforms.night.value = 0.25;
+    sun.color.setRGB(1, 1, 1);
+    hemiLight.color.copy(HEMI_SKY);
+    fill.intensity = 0.5;
+    updateSun({ hud: false }); // the lights and the stars as they are without it
+    return;
+  }
+  realLight.on = true;
+  const { smoothstep, lerp } = THREE.MathUtils;
+  const up = upAt(camera.position, realLight.up);
+  const s = sunState.dir.dot(up); // sine of the sun's elevation where the camera is
+  // Moonlight: up to 3.5 times the light of a night without the moon, with a full moon high up
+  const night = 1 + 2.5 * (moonState.dir ? moonState.illuminated * Math.max(moonState.dir.dot(up), 0) : 0);
+  const key = `${s.toFixed(4)} ${night.toFixed(2)} ${globe ? 1 : 0} ${state.geo?.zmin} ${state.geo?.zmax}`;
+  if (key === realLight.key) {
+    lightGround(); // a handful of materials: those made since (another map, the earth around it) come along
+    return;
+  }
+  realLight.key = key;
+  const fromNight = smoothstep(s, -0.3, -0.05), toDay = smoothstep(s, -0.05, 0.28);
+  const warm = smoothstep(s, -0.05, 0.02) * (1 - smoothstep(s, 0.05, 0.35)); // around sunrise and sunset
+  const cool = 1 - smoothstep(s, -0.12, 0); // after it: what light there is comes from the blue sky
+  // The clouds
+  const u = volumeUniforms;
+  u.sunScene.value.copy(sunState.dir);
+  u.lightKm.value.set((state.geo?.zmin ?? 0) / KM_SCALE, ((state.geo?.zmax ?? 0) - (state.geo?.zmin ?? 0)) / KM_SCALE);
+  u.nightLight.value = night;
+  // The sun's own colour: what is left of its light, as a colour
+  const [r, g, b] = sunTint(Math.max(s, 0));
+  realLight.sun.setRGB(1, 0.3 + (0.7 * g) / r, 0.12 + (0.88 * b) / r);
+  // The lights on the KNMI and the isosurfaces
+  sun.color.copy(realLight.sun);
+  sun.intensity = 2 * smoothstep(s, -0.03, 0.25);
+  hemiLight.color.copy(HEMI_DUSK).lerp(HEMI_SKY, toDay);
+  hemiLight.intensity = lerp(lerp(0.1 * night, 0.45, fromNight), 1.4, toDay);
+  fill.intensity = 0.5 * toDay;
+  // The ground: on the globe its shader has the day and the night side, here only how dark the night is
+  const lum = lerp(lerp(0.07 * night, 0.3, fromNight), 1, toDay);
+  if (globe) groundLight.setRGB(1, 1, 1);
+  else groundLight.setRGB(lum * (1 - 0.25 * cool), lum * (1 - 0.13 * warm - 0.18 * cool), lum * (1 - 0.32 * warm + 0.1 * cool));
+  globeEarthUniforms.night.value = Math.min(0.25, 0.07 * night);
+  lightGroundLines(Math.max(lum, 0.12)); // the lines on the ground: dim in the dark, still there
+  // The haze of a visibility, and the stars: the brightest from when the sun is 4° down, all of them at 15°
+  lightGround();
+  realLight.haze.copy(REAL_HAZE.night).lerp(REAL_HAZE.dusk, fromNight).lerp(HAZE_DAY, toDay).lerp(REAL_HAZE.warm, 0.45 * warm);
+  starUniforms.fade.value = 1 - smoothstep(s, -0.26, -0.07);
 }
 
 // The stars where they are at the shown time: catalogue directions turned with the sidereal time, into the scene
@@ -2157,8 +3859,12 @@ function dataRange() {
 // mapper, which wraps the flat scene around the Earth (see globe.js). The vertical scale is then part of that
 // placement instead of the scale of dataGroup, so changing it rebuilds the geometry. Off: flat, as before.
 let globe = null;
+// The globe needs the grid's projection in the volume shader, which has lon/lat, the rotated pole and the polar
+// stereographic projection: another kind of grid stays flat
+const globeFits = () => !state.grid?.proj || ['rotated', 'stereographic'].includes(state.grid.proj.kind);
+
 function updateGlobeMapper() {
-  const want = $('globeOn').checked && state.grid && state.geo;
+  const want = $('globeOn').checked && state.grid && state.geo && globeFits();
   // A new time of the same grid keeps the mapper (and the bounds computed with it)
   if (want && globe && globe.geo === state.geo && globe.vscale === vscale() && state.geo.globeBounds) return;
   globe = want ? makeGlobe(state.geo, state.grid.proj, vscale()) : null;
@@ -2264,9 +3970,11 @@ function rebuildAll() {
   buildSlices();
   for (const iso of state.isos) buildIso(iso);
   buildVolume();
+  buildLayers();
   buildStreamlines();
   applyRenderMode();
   applyVScale();
+  placeKnmiTower();
   updateHud();
 }
 
@@ -2279,7 +3987,89 @@ function disposeVolume() {
   state.volume.tex.dispose();
   state.volume.tex2?.dispose();
   volumeUniforms.vol2.value = null;
+  for (const which of ['vel', 'vel2']) {
+    state.volume[which]?.dispose();
+    volumeUniforms[which].value = null;
+  }
+  volumeUniforms.advect.value = volumeUniforms.dissolve.value = 0;
   state.volume = null;
+}
+
+// Clouds moving with the wind (see CLOUD_WIND_OPTION): in the in-between frames of an animation the first time is
+// read where the air came from and the second where it goes to, so a cloud travels from where it was to where it
+// will be instead of fading out there and in here (which, drawn above a threshold, shrinks and grows it). For that
+// the volume shader gets the wind of both times as a small texture: per point how far the air moves per hour
+// along the grid's x and y, in parts of the data's width and depth. From the wind speed and direction (where it
+// comes from, clockwise from true north, turned to the grid's north), at 96 points across at most: the wind is
+// smooth. Levels as the volume texture has them: the levels themselves, or resampled to their heights.
+function windVolume(g) {
+  const geo = state.geo;
+  if (g.windVol?.geo === geo) return g.windVol;
+  const { nx, ny, nz, lons, lats, proj } = g, layer = nx * ny;
+  const speed = g.data[g.advect.speed], dir = g.data[g.advect.dir];
+  const cnx = Math.min(nx, 96), cny = Math.min(ny, 96);
+  const placedByHeight = g.vkind === 'pressure' || g.vkind === 'height' || (g.vmode === 'pressure' && !!g.data[g.pressureParam]);
+  const depth = placedByHeight ? 48 : nz;
+  const kmPerHour = g.advect.toMs * 3.6, width = lons.at(-1) - lons[0], height = lats.at(-1) - lats[0];
+  const { pz, zmin, zmax } = geo;
+  const data = new Uint16Array(cnx * cny * depth * 2), du = new Float32Array(nz), dv = new Float32Array(nz);
+  const half = THREE.DataUtils.toHalfFloat;
+  for (let cj = 0; cj < cny; cj++) {
+    const j = Math.round((cj * (ny - 1)) / Math.max(cny - 1, 1));
+    for (let ci = 0; ci < cnx; ci++) {
+      const i = Math.round((ci * (nx - 1)) / Math.max(cnx - 1, 1)), col = j * nx + i;
+      // km per unit of the grid's x and y here, and the angle of true north from the grid's +y
+      let kmx = 111.19 * Math.cos(lats[j] * DEG), kmy = 111.19, north = 0;
+      if (proj) {
+        if (proj.degrees === false) [kmx, kmy] = proj.kmPerUnit(lons[i], lats[j]);
+        const [lon, lat] = proj.toGeo(lons[i], lats[j]);
+        const [x2, y2] = proj.toRot(lon, Math.min(89.9, lat + 0.05));
+        north = Math.atan2((x2 - lons[i]) * kmx, (y2 - lats[j]) * kmy);
+      }
+      kmx = Math.max(kmx, 1e-3);
+      const ca = Math.cos(north), sa = Math.sin(north);
+      for (let k = 0; k < nz; k++) {
+        const s = speed[k * layer + col], d = dir[k * layer + col] * DEG;
+        if (s !== s || d !== d) { du[k] = dv[k] = 0; continue; }
+        const east = -s * Math.sin(d), northward = -s * Math.cos(d); // towards which the wind blows
+        du[k] = ((east * ca + northward * sa) * kmPerHour) / kmx / width;
+        dv[k] = ((-east * sa + northward * ca) * kmPerHour) / kmy / height;
+      }
+      for (let t = 0; t < depth; t++) {
+        let u, v;
+        if (!placedByHeight) {
+          u = du[nz - 1 - t]; // the lowest level first, as in the volume texture
+          v = dv[nz - 1 - t];
+        } else {
+          // At the height of this layer, between the levels around it (k = 0 is the highest level)
+          const z = zmin + ((zmax - zmin) * t) / (depth - 1), h = (k) => pz[k * layer + col];
+          let k = nz - 1;
+          while (k > 0 && h(k - 1) < z) k--;
+          if (k === 0 || z <= h(nz - 1)) { u = du[k]; v = dv[k]; }
+          else {
+            const f = THREE.MathUtils.clamp((z - h(k)) / Math.max(h(k - 1) - h(k), 1e-9), 0, 1);
+            u = du[k] + (du[k - 1] - du[k]) * f;
+            v = dv[k] + (dv[k - 1] - dv[k]) * f;
+          }
+        }
+        const n = ((t * cny + cj) * cnx + ci) * 2;
+        data[n] = half(u);
+        data[n + 1] = half(v);
+      }
+    }
+  }
+  g.windVol = { geo, data, nx: cnx, ny: cny, depth };
+  return g.windVol;
+}
+
+// The wind texture of the shown time ('vel') or of the next one ('vel2') in the volume, for this grid
+function setVolumeWind(which, grid) {
+  const v = state.volume;
+  if (!v || v[`${which}Grid`] === grid) return;
+  v[which]?.dispose();
+  v[which] = grid?.advect ? createWindTexture(windVolume(grid)) : null;
+  v[`${which}Grid`] = grid;
+  volumeUniforms[which].value = v[which];
 }
 
 // In-between frames on the GPU: the next time goes into a second texture once per step, and every in-between
@@ -2290,6 +4080,7 @@ function canBlendOnGpu() {
 }
 
 function prepareVolumeBlend(next) {
+  ensureCloud(next);
   const v = state.volume, g = state.grid;
   if (!v || !sameShape(g, next) || v.geo !== state.geo) return false;
   const { pz, zmin, zmax } = state.geo;
@@ -2304,6 +4095,13 @@ function prepareVolumeBlend(next) {
   }
   v.nextGrid = next;
   volumeUniforms.vol2.value = v.tex2;
+  // Moving with the wind over the hours between the two times (backwards when the next one is earlier)
+  setVolumeWind('vel', g);
+  setVolumeWind('vel2', next);
+  const hours = (Date.parse(next.datetime) - Date.parse(g.datetime)) / 3.6e6;
+  volumeUniforms.advect.value = v.vel && v.vel2 && Number.isFinite(hours) ? hours : 0;
+  volumeUniforms.dissolve.value = g.advect && next.advect ? 1 : 0; // and each time's clouds keep their outline
+  prepareLayersBlend(next);
   return true;
 }
 
@@ -2318,44 +4116,15 @@ function resetVolumeBlend() {
   gpuTween = null;
 }
 
-function buildVolume() {
-  const g = state.grid;
-  const placement = `${g?.nx}x${g?.ny}x${g?.nz}:${globe ? globe.vscale : 'flat'}`;
-  // A new time of the same grid in the same place (same scene positions): only the values change, written into
-  // the texture there is, without a new texture, mesh or shader set-up
-  resetVolumeBlend();
-  if (state.volume && g && state.volume.geo === state.geo && state.volume.placement === placement && $('renderMode').value !== 'iso') {
-    // The next time was already put on the graphics card for the in-between frames: the textures swap roles
-    if (state.volume.nextGrid === g && state.volume.tex2) {
-      [state.volume.tex, state.volume.tex2] = [state.volume.tex2, state.volume.tex];
-      state.volume.nextGrid = null;
-      volumeUniforms.vol.value = state.volume.tex;
-      volumeUniforms.vol2.value = state.volume.tex2;
-      return;
-    }
-    state.volume.nextGrid = null;
-    const { pz, zmin, zmax } = state.geo, tex = state.volume.tex;
-    const placedByHeight = g.vkind === 'pressure' || g.vkind === 'height' || (g.vmode === 'pressure' && !!g.data[g.pressureParam]);
-    const vol = resampleVolume(g.data[g.param], g.nx, g.ny, g.nz, pz, zmin, zmax, !placedByHeight, tex.image.data);
-    if (vol.data === tex.image.data) {
-      tex.needsUpdate = true;
-      return;
-    }
-  }
-  disposeVolume();
-  if (!g || g.nz < 2 || $('renderMode').value === 'iso') return;
-  const { px, py, pz, zmin, zmax } = state.geo;
-  // Evenly spaced model levels go into the texture as they are; anything placed at real heights is resampled
-  const placedByHeight = g.vkind === 'pressure' || g.vkind === 'height' || (g.vmode === 'pressure' && !!g.data[g.pressureParam]);
-  const vol = resampleVolume(g.data[g.param], g.nx, g.ny, g.nz, pz, zmin, zmax, !placedByHeight);
-  const tex = createVolumeTexture(vol, g.nx, g.ny);
-  volumeUniforms.vol.value = tex;
-  volumeUniforms.texSize.value.set(g.nx, g.ny, vol.depth);
-  const mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), volumeMaterial);
+// A volume's box in the scene, and what its shader needs to know of the grid: the box around the data, on the
+// globe the bounding box of the curved data. For the main volume and for those of the extra layers, which share
+// these uniforms.
+function placeVolumeMesh(mesh, g) {
+  const { px, py, zmin, zmax } = state.geo;
   const wantGlobe = !!globe;
-  if (('GLOBE' in volumeMaterial.defines) !== wantGlobe) { // (the define's value is '', so not its truth)
-    if (wantGlobe) volumeMaterial.defines.GLOBE = ''; else delete volumeMaterial.defines.GLOBE;
-    volumeMaterial.needsUpdate = true;
+  if (('GLOBE' in mesh.material.defines) !== wantGlobe) { // (the define's value is '', so not its truth)
+    if (wantGlobe) mesh.material.defines.GLOBE = ''; else delete mesh.material.defines.GLOBE;
+    mesh.material.needsUpdate = true;
   }
   if (globe) {
     // The box is the bounding box of the curved data; the shader turns every sample back to the flat texture
@@ -2372,16 +4141,65 @@ function buildVolume() {
     u.gK.value.set(kx, ky);
     u.gFlat0.value.set(px[0], py[0], zmin);
     u.gFlatSize.value.set(px.at(-1) - px[0], py.at(-1) - py[0], zmax - zmin);
-    u.gRotated.value = g.proj ? 1 : 0;
-    if (g.proj) u.gPole.value.set(g.proj.lon0, g.proj.oLatP);
+    u.gRotated.value = g.proj?.kind === 'rotated' ? 1 : g.proj?.kind === 'stereographic' ? 2 : 0;
+    if (g.proj?.kind === 'rotated') u.gPole.value.set(g.proj.lon0, g.proj.oLatP);
+    if (g.proj?.kind === 'stereographic') {
+      u.gPole.value.set(g.proj.lon0, 90); // its lon_0, turned by in the shader as a rotated pole's
+      u.gStereo.value.set(g.proj.k, g.proj.e, g.proj.sign);
+    }
   } else {
     mesh.scale.set(px.at(-1) - px[0], py.at(-1) - py[0], zmax - zmin);
     mesh.position.set((px[0] + px.at(-1)) / 2, (py[0] + py.at(-1)) / 2, (zmin + zmax) / 2);
   }
+}
+
+function buildVolume() {
+  const g = state.grid;
+  const placement = `${g?.nx}x${g?.ny}x${g?.nz}:${globe ? globe.vscale : 'flat'}`;
+  // A new time of the same grid in the same place (same scene positions): only the values change, written into
+  // the texture there is, without a new texture, mesh or shader set-up
+  resetVolumeBlend();
+  if (state.volume && g && state.volume.geo === state.geo && state.volume.placement === placement && $('renderMode').value !== 'iso') {
+    // The next time was already put on the graphics card for the in-between frames: the textures swap roles
+    if (state.volume.nextGrid === g && state.volume.tex2) {
+      [state.volume.tex, state.volume.tex2] = [state.volume.tex2, state.volume.tex];
+      state.volume.nextGrid = null;
+      volumeUniforms.vol.value = state.volume.tex;
+      volumeUniforms.vol2.value = state.volume.tex2;
+      // And their winds
+      const sv = state.volume;
+      [sv.vel, sv.vel2, sv.velGrid, sv.vel2Grid] = [sv.vel2, sv.vel, sv.vel2Grid, sv.velGrid];
+      volumeUniforms.vel.value = sv.vel;
+      volumeUniforms.vel2.value = sv.vel2;
+      setVolumeWind('vel', g);
+      return;
+    }
+    state.volume.nextGrid = null;
+    const { pz, zmin, zmax } = state.geo, tex = state.volume.tex;
+    const placedByHeight = g.vkind === 'pressure' || g.vkind === 'height' || (g.vmode === 'pressure' && !!g.data[g.pressureParam]);
+    const vol = resampleVolume(g.data[g.param], g.nx, g.ny, g.nz, pz, zmin, zmax, !placedByHeight, tex.image.data);
+    if (vol.data === tex.image.data) {
+      tex.needsUpdate = true;
+      setVolumeWind('vel', g);
+      return;
+    }
+  }
+  disposeVolume();
+  if (!g || g.nz < 2 || $('renderMode').value === 'iso') return;
+  const { px, py, pz, zmin, zmax } = state.geo;
+  // Evenly spaced model levels go into the texture as they are; anything placed at real heights is resampled
+  const placedByHeight = g.vkind === 'pressure' || g.vkind === 'height' || (g.vmode === 'pressure' && !!g.data[g.pressureParam]);
+  const vol = resampleVolume(g.data[g.param], g.nx, g.ny, g.nz, pz, zmin, zmax, !placedByHeight);
+  const tex = createVolumeTexture(vol, g.nx, g.ny);
+  volumeUniforms.vol.value = tex;
+  volumeUniforms.texSize.value.set(g.nx, g.ny, vol.depth);
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), volumeMaterial);
+  placeVolumeMesh(mesh, g);
   mesh.renderOrder = 10;
   mesh.frustumCulled = false;
   volumeGroup.add(mesh);
   state.volume = { mesh, tex, geo: state.geo, placement };
+  setVolumeWind('vel', g);
 }
 
 function applyRenderMode() {
@@ -2529,8 +4347,10 @@ function buildBox() {
   Object.assign(boxBuilt, { geo: state.geo, globe });
   disposeChildren(boxGroup);
   const { px, py, zmin, zmax } = state.geo;
-  // Data all around the Earth on the globe: a box has no meaning there (its edges would loop at the poles)
-  if (globe && state.grid.lons.at(-1) - state.grid.lons[0] > 300) return;
+  // Data all around the Earth on the globe: a box has no meaning there (its edges would loop at the poles). Of a
+  // grid in degrees: one in lengths, like the radar's of 700 km, is not around the Earth by its numbers
+  const inDegrees = state.grid.proj?.degrees !== false;
+  if (globe && inDegrees && state.grid.lons.at(-1) - state.grid.lons[0] > 300) return;
   if (globe) {
     // The 12 edges, curved along the globe
     const x = [px[0], px.at(-1)], y = [py[0], py.at(-1)], z = [zmin, zmax], pts = [];
@@ -2586,7 +4406,7 @@ function buildBorders() {
     const pts = [];
     for (const line of gridBorders(proj)) {
       for (let n = 1; n < line.length; n++) {
-        if (Math.abs(line[n][0] - line[n - 1][0]) > 180) continue; // wraps around the (rotated) date line
+        if (proj?.degrees !== false && Math.abs(line[n][0] - line[n - 1][0]) > 180) continue; // wraps around the (rotated) date line
         const s = clipSegment(line[n - 1][0], line[n - 1][1], line[n][0], line[n][1], rect);
         if (s) pts.push((s[0] - lon0) * kx, (s[1] - lat0) * ky, z, (s[2] - lon0) * kx, (s[3] - lat0) * ky, z);
       }
@@ -2627,7 +4447,7 @@ function drawVectorBitmap(bbox, proj, width, height) {
   const id = ++vectorJobId;
   return new Promise((resolve, reject) => {
     vectorJobs.set(id, { resolve, reject });
-    vectorWorker.postMessage({ id, url: BORDERS_URL, bbox, pole: proj ? { lon0: proj.lon0, oLatP: proj.oLatP } : null, width, height });
+    vectorWorker.postMessage({ id, url: BORDERS_URL, bbox, proj: proj?.params ?? null, width, height });
   });
 }
 let resolveVectorData;
@@ -2718,10 +4538,25 @@ function buildGround() {
   }
   const ground = new THREE.Mesh(plane, mat);
   if (!globe) ground.position.set(cx, cy, zg);
+  else {
+    // For the fine grid while walking (see walkGrid): in the flat scene's x and y, placed on the globe
+    const g = globe;
+    ground.userData.regrid = {
+      x0: px[0], x1: px.at(-1), y0: py[0], y1: py.at(-1), key: g,
+      at: (r) => [...flatXY(camera.position), r, r],
+      place: (x, y, out) => g.place(x, y, zg, out),
+      uv: (x, y, out) => { out[0] = (x - px[0]) / w; out[1] = (y - py[0]) / h; },
+      xy: (x, y, out) => { out[0] = x; out[1] = y; },
+    };
+  }
   groundGroup.add(ground);
 
   const layer = groundLayer();
   if (!layer) return;
+  if (layer === PLAIN_LAYER) {
+    plainGround(mat, 1);
+    return;
+  }
   const iw = 1536, ih = Math.min(2048, Math.round((iw * h) / w));
   const url = `${WMS_URL}SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=${encodeURIComponent(layer)}&STYLES=` +
     `&CRS=${proj ? encodeURIComponent(`PROJ4:${proj.proj4}`) : 'CRS:84'}&BBOX=${lons[0]},${lats[0]},${lons.at(-1)},${lats.at(-1)}` +
@@ -2732,7 +4567,7 @@ function buildGround() {
   texture.then((tex) => {
     if (!tex || ground.parent !== groundGroup) return;
     mat.map = tex;
-    mat.color.setScalar(Number($('mapBrightness').value));
+    groundColour(mat, (c) => c.setScalar(Number($('mapBrightness').value)));
     mat.needsUpdate = true;
     requestRender();
   });
@@ -2756,11 +4591,10 @@ function buildEarth() {
   const { lon0, lat0, kx, ky, zmin, ext } = state.geo;
   const half = (EARTH_SIZE - 1) / 2;
   const dLon = lons.at(-1) - lons[0], dLat = lats.at(-1) - lats[0];
-  // Around the data area, limited to the coordinate range of the CRS
-  const bbox = [
-    Math.max(-180, lons[0] - half * dLon), Math.max(-90, lats[0] - half * dLat),
-    Math.min(180, lons.at(-1) + half * dLon), Math.min(90, lats.at(-1) + half * dLat),
-  ];
+  // Around the data area, limited to the coordinate range of the CRS (a grid in lengths has no such range)
+  const around = [lons[0] - half * dLon, lats[0] - half * dLat, lons.at(-1) + half * dLon, lats.at(-1) + half * dLat];
+  const bbox = proj?.degrees === false ? around
+    : [Math.max(-180, around[0]), Math.max(-90, around[1]), Math.min(180, around[2]), Math.min(90, around[3])];
   const sx = (v) => (v - lon0) * kx, sy = (v) => (v - lat0) * ky;
   const w = sx(bbox[2]) - sx(bbox[0]), h = sy(bbox[3]) - sy(bbox[1]);
   const z = zmin - ext * 0.006; // below the map under the data, so that one stays on top
@@ -2783,6 +4617,10 @@ function buildEarth() {
 
   const layer = $('baseLayer').value;
   if (!layer) return;
+  if (layer === PLAIN_LAYER) {
+    plainGround(mat, 0.85); // a little darker than the data area
+    return;
+  }
   const iw = 2048, ih = Math.max(64, Math.min(2048, Math.round((iw * h) / w)));
   const url = `${WMS_URL}SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=${encodeURIComponent(layer)}&STYLES=` +
     `&CRS=${proj ? encodeURIComponent(`PROJ4:${proj.proj4}`) : 'CRS:84'}&BBOX=${bbox.join(',')}` +
@@ -2791,7 +4629,7 @@ function buildEarth() {
   texture.then((tex) => {
     if (!tex || earth.parent !== earthGroup) return;
     mat.map = tex;
-    mat.color.setScalar(Number($('mapBrightness').value) * EARTH_BRIGHTNESS);
+    groundColour(mat, (c) => c.setScalar(Number($('mapBrightness').value) * EARTH_BRIGHTNESS));
     mat.needsUpdate = true;
     requestRender();
   });
@@ -2799,7 +4637,7 @@ function buildEarth() {
 
 // The whole Earth in globe mode: a lon/lat grid on the sphere, just below the map under the data, with the
 // base map of the whole world (CRS:84) and faint degree lines. With the sun on, the night side is darker.
-const globeEarthUniforms = { sunDir: { value: new THREE.Vector3(0, 0, 1) }, sunOn: { value: 0 } };
+const globeEarthUniforms = { sunDir: { value: new THREE.Vector3(0, 0, 1) }, sunOn: { value: 0 }, night: { value: 0.25 } }; // night: how light the night side is
 const GLOBE_LAYER = 'countryfilled'; // a base layer of the whole world
 // On the globe, the night side darker when the sun is on: the light from the direction of the sun on the radial
 // normal (for the Earth around the data and the map under it)
@@ -2807,14 +4645,15 @@ function addNightShading(mat) {
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.sunDir = globeEarthUniforms.sunDir;
     shader.uniforms.sunOn = globeEarthUniforms.sunOn;
+    shader.uniforms.nightSide = globeEarthUniforms.night;
     shader.uniforms.globeCentre = { value: new THREE.Vector3(...globe.centre) };
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', '#include <common>\nuniform vec3 globeCentre;\nvarying vec3 vRadial;')
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvRadial = position - globeCentre;');
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvRadial = (modelMatrix * vec4(position, 1.0)).xyz - globeCentre;');
     shader.fragmentShader = shader.fragmentShader
-      .replace('#include <common>', '#include <common>\nuniform vec3 sunDir;\nuniform float sunOn;\nvarying vec3 vRadial;')
+      .replace('#include <common>', '#include <common>\nuniform vec3 sunDir;\nuniform float sunOn, nightSide;\nvarying vec3 vRadial;')
       .replace('#include <map_fragment>', `#include <map_fragment>
-        if (sunOn > 0.5) diffuseColor.rgb *= mix(0.25, 1.0, smoothstep(-0.08, 0.12, dot(normalize(vRadial), normalize(sunDir))));`);
+        if (sunOn > 0.5) diffuseColor.rgb *= mix(nightSide, 1.0, smoothstep(-0.08, 0.12, dot(normalize(vRadial), normalize(sunDir))));`);
   };
   mat.customProgramCacheKey = () => 'globe-night';
 }
@@ -2851,6 +4690,25 @@ function buildGlobeEarth() {
   addNightShading(mat);
   const earth = new THREE.Mesh(geom, mat);
   earth.frustumCulled = false;
+  {
+    // For the fine grid while walking (see walkGrid): in lon and lat, placed on the globe; r km is r / 111.19°
+    // of latitude, and more of longitude away from the equator
+    const g = globe, { lon0, lat0, kx, ky } = state.geo, proj = state.grid.proj;
+    earth.userData.regrid = {
+      x0: -180, x1: 180, y0: -90, y1: 90, key: g,
+      at: (r) => {
+        const u = g.unplace(camera.position.x, camera.position.y, camera.position.z), deg = r / 111.19;
+        return [u.lon, u.lat, deg / Math.max(Math.cos(THREE.MathUtils.degToRad(u.lat)), 0.05), deg];
+      },
+      place: (lon, lat, out) => g.placeLonLat(lon, lat, h, out),
+      uv: (lon, lat, out) => { out[0] = (lon + 180) / 360; out[1] = (lat + 90) / 180; },
+      xy: (lon, lat, out) => {
+        const [gx, gy] = proj ? proj.toRot(lon, lat) : [lon0 + ((lon - lon0 + 540) % 360) - 180, lat];
+        out[0] = (gx - lon0) * kx;
+        out[1] = (gy - lat0) * ky;
+      },
+    };
+  }
   earthGroup.add(earth);
 
   // Degree lines every 15°, just above the map under the data (which can cover the whole Earth)
@@ -2865,13 +4723,17 @@ function buildGlobeEarth() {
   // The selected base layer may cover only Europe (empty elsewhere): the globe uses a world layer, and the map
   // under the data keeps the selected one
   if (!$('baseLayer').value) return;
+  if ($('baseLayer').value === PLAIN_LAYER) {
+    plainGround(mat, 0.85);
+    return;
+  }
   const vector = $('baseLayer').value === VECTOR_LAYER; // the same vector map around the data, a little darker
   const url = `${WMS_URL}SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=${GLOBE_LAYER}&STYLES=` +
     '&CRS=CRS:84&BBOX=-180,-90,180,90&WIDTH=4096&HEIGHT=2048&FORMAT=image/png&TRANSPARENT=FALSE';
   (vector ? vectorMapTexture('globe', [-180, -90, 180, 90], null, 4096) : getMapTexture(url, 'globe')).then((tex) => {
     if (!tex || earth.parent !== earthGroup) return;
     mat.map = tex;
-    mat.color.setScalar(Number($('mapBrightness').value) * (vector ? 0.7 : 0.35)); // darker than the data area, which stays on top
+    groundColour(mat, (c) => c.setScalar(Number($('mapBrightness').value) * (vector ? 0.7 : 0.35))); // darker than the data area, which stays on top
     mat.needsUpdate = true;
     requestRender();
   });
@@ -2932,8 +4794,9 @@ async function loadBaseLayers() {
   sel.innerHTML = '';
   sel.append(option('', 'None'));
   sel.append(option(VECTOR_LAYER, 'Land and sea (vector, Natural Earth)'));
+  sel.append(option(PLAIN_LAYER, 'Plain ground (no map)'));
   for (const l of layers) sel.append(option(l.name, l.title && l.title !== l.name ? l.title : l.name));
-  sel.value = current === VECTOR_LAYER || layers.some((l) => l.name === current) ? current : '';
+  sel.value = current === VECTOR_LAYER || current === PLAIN_LAYER || layers.some((l) => l.name === current) ? current : '';
   if (state.grid) buildGround(); // now the layer's extent is known (see groundLayer)
 }
 
@@ -2994,10 +4857,12 @@ function sliceGeometry(nu, nv, mapper) {
   return geom;
 }
 
-// Axis text for an x or y value: °E/°N, or rotated degrees on a native rotated pole grid.
+// Axis text for an x or y value: °E/°N, rotated degrees on a native rotated pole grid, or the grid's own x and y
+// (km) on a native grid in lengths.
 const axisText = (v, axis, digits = 2) => {
-  const n = typeof v === 'number' ? fmt(v, digits) : v;
-  return state.grid?.proj ? `${n}° r${axis === 'x' ? 'lon' : 'lat'}` : `${n}°${axis === 'x' ? 'E' : 'N'}`;
+  const n = typeof v === 'number' ? fmt(v, digits) : v, proj = state.grid?.proj;
+  if (proj?.degrees === false) return `${axis} ${n} ${proj.unit}`;
+  return proj ? `${n}° r${axis === 'x' ? 'lon' : 'lat'}` : `${n}°${axis === 'x' ? 'E' : 'N'}`;
 };
 
 function buildSlices() {
@@ -3317,7 +5182,9 @@ function buildLabels() {
   // On the globe, data reaching far towards a pole gets its longitude labels along the latitude nearest the
   // equator (not at the pole, where they would all meet), and data all around the Earth its latitude labels
   // along the meridian nearest 0° and its levels at the equator
-  const nearPole = globe && (lats[0] < -60 || lats.at(-1) > 60), allAround = globe && lons.at(-1) - lons[0] > 300;
+  // (grids in degrees only: the x and y of a grid in lengths, like the radar's, are not angles)
+  const inDegrees = state.grid.proj?.degrees !== false;
+  const nearPole = globe && inDegrees && (lats[0] < -60 || lats.at(-1) > 60), allAround = globe && inDegrees && lons.at(-1) - lons[0] > 300;
   const clampTo = (v, a, b) => Math.min(Math.max(v, a), b);
   const lonLabelY = nearPole ? (clampTo(0, lats[0], lats.at(-1)) - lat0) * ky : py[0] - pad;
   const latLabelX = allAround ? (clampTo(0, lons[0], lons.at(-1)) - lon0) * kx : px[0] - pad * 1.6;
@@ -3339,7 +5206,7 @@ function buildLabels() {
     // All around the Earth: level labels at one spot would only pile up in front of the data
   } else if (vkind === 'pressure' || vkind === 'height') {
     // A label per level at its height, skipping levels too close to the previous label
-    const text = VERTICAL_KINDS[vkind].text;
+    const text = verticalInfo(state.grid).text;
     let lastZ = -Infinity;
     for (let k = levels.length - 1; k >= 0; k--) {
       const z = state.geo.pz[k * state.grid.nx * state.grid.ny] * s;
@@ -3366,13 +5233,13 @@ function buildLabels() {
 let globeRebuildTimer = 0;
 function applyVScale() {
   const s = vscale();
-  $('vscale').nextElementSibling.textContent = `×${s.toFixed(s < 1 ? 2 : 1)}`;
   if (globe && globe.vscale !== s) {
     // On the globe the vertical scale is part of every placed point: rebuild once the slider settles
     clearTimeout(globeRebuildTimer);
     globeRebuildTimer = setTimeout(() => state.grid && rebuildAll(), 150);
   } else if (!globe) {
     dataGroup.scale.z = s;
+    if (state.geo) placeKnmiTower(); // stretched with the heights
   }
   // The labels depend on the grid layout (kept in state.geo), the vertical scale and the globe, not on the time
   // (on the globe the mapper, which carries the vertical scale; it is replaced when that changes)
@@ -3407,7 +5274,16 @@ function setOrbitUp(up) {
 
 // view (optional, e.g. from a preset): { azimuth (where the camera is, degrees clockwise from grid north),
 // elevation (degrees above the horizontal), distance (× the fitted distance) }
+// A new view (see fitCameraOrbit); looking around goes on from it
 function fitCamera(view = null) {
+  const looking = look.active;
+  leaveLook();
+  fitCameraOrbit(view);
+  if (looking) startLook();
+}
+function fitCameraOrbit(view = null) {
+  stopWalk(); // a new view replaces the walk,
+  walkLayers(false); // and the ground it was on
   stopFlight(); // a new view starts at rest, with the mouse
   if (flight.active) {
     flight.active = false;
@@ -3447,7 +5323,7 @@ function fitCamera(view = null) {
     controls.target.set(0, 0, zmid);
     camera.position.set(-d * 0.35, -d * 0.95, zmid + d * 0.55);
     if (view) placeCamera(view, controls.target, d);
-    camera.near = d / 500;
+    camera.near = fitNear = d / 500;
     camera.far = d * 20;
   }
   camera.updateProjectionMatrix();
@@ -3475,6 +5351,7 @@ function syncViewControls() {
   mirror($('parameter'), $('vcParam'), state.grid?.selection ?? state.grid?.param);
   // Streamlines toggle, only for the derived wind
   $('vcStreamWrap').hidden = !state.grid?.wind;
+  $('vcCloudWrap').hidden = !state.grid?.cloud; // the critical relative humidity, only for the derived clouds
   const sameInstance = state.grid && state.grid.instance === $('instance').value;
   mirror($('datetime'), $('vcTime'), sameInstance ? state.grid.datetime : null);
   const t = $('vcTime');
@@ -3502,13 +5379,12 @@ function syncViewControls() {
   $('vcDensityOut').textContent = $('volDensity').nextElementSibling.textContent;
 
   if (!keep($('vcVscale'))) $('vcVscale').value = $('vscale').value;
-  $('vcVscaleOut').textContent = `×${vscale().toFixed(vscale() < 1 ? 2 : 1)}`;
 }
 
 // "levels 1–90", "levels 1–88 every 3", "300–850 hPa (3 levels)", "10000–100 m (9 levels)"
 function levelsText(g) {
   const first = g.levels[0], last = g.levels.at(-1);
-  if (g.vkind === 'pressure' || g.vkind === 'height') return `${first}–${last} ${VERTICAL_KINDS[g.vkind].unit} (${g.nz} levels)`;
+  if (g.vkind === 'pressure' || g.vkind === 'height') return `${first}–${last} ${verticalInfo(g).unit} (${g.nz} levels)`;
   const step = g.nz > 1 ? g.levels[1] - g.levels[0] : 1;
   return `levels ${first}–${last}${step > 1 ? ` every ${step}` : ''}`;
 }
@@ -3522,9 +5398,9 @@ function updateHud() {
   if (g.shownTime) return;
   const isoTxt = state.isos.filter((i) => i.visible).map((i) => `${fmt(i.value)} ${g.unit}`).join(', ');
   $('hud').innerHTML =
-    `<b>${g.wind ? `wind (${g.wind.speed} + ${g.wind.dir})` : g.param}</b> · ${g.datetime || ''}<br>` +
+    `<b>${g.wind ? `wind (${g.wind.speed} + ${g.wind.dir})` : g.cloud ? `cloud fraction (from ${g.cloud.t} + ${g.cloud.td}, RHc ${g.cloudRh}%)` : g.param}</b> · ${g.datetime || ''}<br>` +
     `run ${g.instance || '–'} · ${levelsText(g)} · ${g.nx}×${g.ny}×${g.nz}` +
-    `${g.proj ? ' · native rotated pole grid' : ''}<br>` +
+    `${g.proj ? ` · native ${g.proj.name} grid` : ''}<br>` +
     `read ${fmtCount(g.valuesRead)} values (${g.sourceSize.join('×')} × ${g.nz} levels${Object.keys(g.data).length > 1 ? ` × ${Object.keys(g.data).length} parameters` : ''})` +
     `${g.valuesMissing ? `, ${fmtCount(g.valuesMissing)} without data` : ''}` +
     `${g.stride > 1 ? ` · shown as ${fmtCount(g.nx * g.ny * g.nz)} points (${g.stride}×${g.stride} averaged)` : ''}<br>` +
@@ -3559,15 +5435,21 @@ function pick() {
   const lines = [
     `<b>${fmt(value, 2)} ${g.unit}</b>${iso ? ' (isosurface)' : ''}`,
     `${fmt(lon, 3)}°E ${fmt(lat, 3)}°N`,
-    ...(g.proj ? [`grid ${fmt(x, 3)}° rlon ${fmt(y, 3)}° rlat`] : []),
+    ...(g.proj ? [g.proj.degrees === false ? `grid x ${fmt(x, 1)} y ${fmt(y, 1)} ${g.proj.unit}` : `grid ${fmt(x, 3)}° rlon ${fmt(y, 3)}° rlat`] : []),
     g.vkind === 'pressure' || g.vkind === 'height'
-      ? `${fmt(lerpArr(g.levels, ijk.z), 0)} ${VERTICAL_KINDS[g.vkind].unit}`
+      ? `${fmt(lerpArr(g.levels, ijk.z), g.vkm === 1 ? 2 : 0)} ${verticalInfo(g).unit}`
       : `model level ${fmt(lerpArr(g.levels, ijk.z), 1)}`,
   ];
   if (g.wind) {
     const n = (Math.round(ijk.z) * g.ny + Math.round(ijk.y)) * g.nx + Math.round(ijk.x);
     const d = g.data[g.wind.dir][n];
     if (d === d) lines.splice(1, 0, `wind from ${fmt(d, 0)}°`);
+  }
+  if (g.cloud) {
+    const t = sampleField(g.data[g.cloud.t], ijk.x, ijk.y, ijk.z), td = sampleField(g.data[g.cloud.td], ijk.x, ijk.y, ijk.z);
+    const unit = paramUnit(g.cloud.t);
+    const rh = g.data[CLOUD_RH_PARAM] ? sampleField(g.data[CLOUD_RH_PARAM], ijk.x, ijk.y, ijk.z) : NaN;
+    if (t === t && td === td) lines.splice(1, 0, `T ${fmt(t, 1)} · Td ${fmt(td, 1)}${unit ? ` ${unit}` : ''}${rh === rh ? ` · RH ${fmt(rh, 0)}%` : ''}`);
   }
   const p = g.data[g.pressureParam];
   if (p) {
@@ -3658,8 +5540,9 @@ async function applyPreset(p) {
   const bbox = p.bbox === 'full' ? fullDomainBBox() : p.bbox;
   if (bbox) setBBox(bbox);
   if (p.parameter) {
-    if (!state.collection.parameter_names?.[p.parameter]) {
-      setStatus(`Parameter ${p.parameter} not in this collection`, true);
+    if (![...$('parameter').options].some((o) => o.value === p.parameter)) { // derived ones are listed when possible
+      const what = { [WIND_OPTION]: 'wind speed and direction', [CLOUD_OPTION]: 'air temperature and dew point', [CLOUD_WIND_OPTION]: 'air temperature, dew point and wind' }[p.parameter];
+      setStatus(what ? `This collection has no ${what}` : `Parameter ${p.parameter} not in this collection`, true);
       return;
     }
     $('parameter').value = p.parameter;
@@ -3669,53 +5552,125 @@ async function applyPreset(p) {
   if (p.levelsPerRequest != null) $('levelsPerRequest').value = p.levelsPerRequest;
   $('serverResolution').value = p.resolution ? p.resolution.join('x') : ''; // presets without it use the server's grid
   if (p.gridCells != null) $('gridOn').checked = p.gridCells; // drawn when the data is shown
+  $('minimapOn').checked = p.minimap ?? false; // the minimap while walking or flying: presets without it hide it
+  minimap.key = '';
+  $('boxOn').checked = p.box ?? true; // the box around the data: presets without it show it
+  boxGroup.visible = $('boxOn').checked;
   if (p.earth != null) $('earthOn').checked = p.earth;
   if (p.globe != null) $('globeOn').checked = p.globe;
   if (p.baseLayer != null && [...$('baseLayer').options].some((o) => o.value === p.baseLayer)) $('baseLayer').value = p.baseLayer;
   if (p.sun != null) $('sunOn').checked = p.sun;
   if (p.starNames != null) $('starNamesOn').checked = p.starNames;
   if (p.tween != null) $('tweenStep').value = String(p.tween);
+  if (p.frameTime != null) $('vcSpeed').value = String(p.frameTime); // ms per time of the animation
   if (p.tour != null && !p.tour && tour.active) stopTour();
   if (p.sky != null) {
     $('skyOn').checked = p.sky;
     skyGroup.visible = celestialGroup.visible = p.sky;
   }
   if (p.concurrency != null) $('concurrency').value = p.concurrency;
+  $('vcPrefetch').value = String(p.prefetch ?? 2); // times loaded ahead while animating
+  $('bgLoad').checked = p.bgLoad ?? false; // the other times in the background: presets without it switch it off
+  $('realLightOn').checked = p.realLight ?? false; // the light as it really is at the time: presets without it switch it off
   if (p.levels === 'all') {
     $('levelFrom').value = $('levelFrom').min || 1;
     $('levelTo').value = $('levelTo').max || 90;
   } else if (p.levels) {
     [$('levelFrom').value, $('levelTo').value] = p.levels;
   }
+  applyStyle(p);
+  if (!(await loadData({ retry }))) return; // not loaded: the view stays as it was
+  $('vcWalkVisibility').value = String(p.visibility ?? 0); // presets without it: off
+  fitCamera(p.view); // a preset starts with its own view (or the default one)
+  if (p.tour) {
+    $('vcTour').checked = true;
+    tour.slow = p.tour === 'slow'; // tour: true, 'slow' for Fly around slow, or 'plane' for Fly around as a plane
+    startTour(p.tour === 'plane');
+  }
+  if (p.walkHeight != null) $('vcWalkHeight').value = String(p.walkHeight);
+  if (p.walk) startWalk();
+}
+
+// The look of a preset (or CLOUD_STYLE): how the values are drawn, their colours, threshold and vertical scale.
+// volColor, colormap, range and quality fall back to the defaults; the others stay as they are when not given.
+function applyStyle(p) {
   if (p.renderMode) {
     $('renderMode').value = p.renderMode;
     applyRenderMode();
   }
   if (p.volStyle != null) $('volStyle').value = p.volStyle;
+  $('volColor').value = p.volColor ?? 'fit'; // presets without them use the defaults
+  $('colormap').value = p.colormap ?? 'turbo';
+  $('autoRange').checked = !p.range;
+  $('rangeMin').disabled = $('rangeMax').disabled = !p.range;
+  if (p.range) [$('rangeMin').value, $('rangeMax').value] = p.range; // otherwise set from the data when shown
+  updateColormap();
+  if (p.cloudRh != null) {
+    $('vcCloudRh').value = p.cloudRh;
+    $('vcCloudRhOut').textContent = `${p.cloudRh}%`;
+  }
   if (p.density != null) $('volDensity').value = Math.log10(p.density); // the slider is logarithmic
+  // The volume's quality (ray-marching steps); presets without it use the default
+  $('volSteps').value = p.quality ?? $('volSteps').defaultValue;
+  $('volSteps').dispatchEvent(new Event('input')); // its read-out
   if (p.threshold != null) {
     const iso = state.isos[0] || addIso(p.threshold);
     iso.value = p.threshold;
     iso.el.range.value = iso.el.num.value = p.threshold;
     if (!iso.visible) iso.el.row.querySelector('input[type=checkbox]').click();
   }
-  if (p.vscale) $('vscale').value = Math.log10(p.vscale);
+  if (p.vscale) {
+    // The choice of the Vertical scale nearest to it
+    const choices = [...$('vscale').options].map((o) => Number(o.value));
+    $('vscale').value = String(choices.reduce((a, b) => (Math.abs(b - p.vscale) < Math.abs(a - p.vscale) ? b : a)));
+  }
   updateVolumeSettings();
   updateIsoLines();
   applyVScale();
-  if (!(await loadData({ retry }))) return; // not loaded: the view stays as it was
-  fitCamera(p.view); // a preset starts with its own view (or the default one)
-  if (p.tour) {
-    $('vcTour').checked = true;
-    startTour();
-  }
 }
 
-for (const p of PRESETS) {
-  const b = document.createElement('button');
-  b.innerHTML = `${p.name}<small>${p.description}</small>`;
-  b.addEventListener('click', () => applyPreset(p));
-  $('presetList').append(b);
+// The current look, as applyStyle takes it
+function currentStyle() {
+  return {
+    renderMode: $('renderMode').value,
+    volStyle: $('volStyle').value,
+    volColor: $('volColor').value,
+    colormap: $('colormap').value,
+    range: $('autoRange').checked ? null : [Number($('rangeMin').value), Number($('rangeMax').value)],
+    threshold: state.isos[0]?.value,
+    density: 10 ** Number($('volDensity').value),
+    quality: Number($('volSteps').value),
+    vscale: vscale(),
+  };
+}
+
+// Switching the parameter to Clouds by hand gives it the cloud look; switching away again brings back the look
+// from before (or the default colours, when Clouds came with a preset)
+let styleBeforeClouds = null, parameterBefore = null;
+function styleForSelection(before, after) {
+  if (isCloudOption(after) && !isCloudOption(before)) {
+    styleBeforeClouds = currentStyle();
+    applyStyle(CLOUD_STYLE);
+  } else if (isCloudOption(before) && !isCloudOption(after)) {
+    applyStyle(styleBeforeClouds || {});
+    styleBeforeClouds = null;
+  }
+}
+for (const id of ['parameter', 'vcParam']) $(id).addEventListener('focus', () => { parameterBefore = $(id).value; });
+
+// The featured presets on top, the others in a collapsed "More presets" under them
+{
+  const more = document.createElement('details');
+  more.className = 'subsection more-presets';
+  const others = PRESETS.filter((p) => !p.featured);
+  more.innerHTML = `<summary>More presets (${others.length})</summary><div class="presets"></div>`;
+  for (const p of [...PRESETS.filter((p) => p.featured), ...others]) {
+    const b = document.createElement('button');
+    b.innerHTML = `${p.name}<small>${p.description}</small>`;
+    b.addEventListener('click', () => applyPreset(p));
+    (p.featured ? $('presetList') : more.lastElementChild).append(b);
+  }
+  if (others.length) $('presetList').append(more);
 }
 $('load').addEventListener('click', () => loadData()); // from the caches when there
 $('cancel').addEventListener('click', () => { stopAnimation(); state.abort?.abort(); });
@@ -3880,10 +5835,17 @@ $('vscale').addEventListener('input', applyVScale);
 
 // Controls in the 3D view: they set the panel controls and fire the same events
 $('vcParam').addEventListener('change', () => {
-  $('parameter').value = $('vcParam').value;
+  const chosen = $('vcParam').value; // read first: the new look syncs the view bar to the parameter shown
+  styleForSelection(parameterBefore, chosen);
+  parameterBefore = $('parameter').value = $('vcParam').value = chosen;
   loadData();
 });
-$('parameter').addEventListener('change', syncViewControls);
+$('parameter').addEventListener('change', () => {
+  const chosen = $('parameter').value;
+  styleForSelection(parameterBefore, chosen);
+  parameterBefore = chosen;
+  syncViewControls();
+});
 const showTime = (value) => {
   if (!value) return;
   $('datetime').value = value;
@@ -3896,6 +5858,18 @@ $('vcTimePrev').addEventListener('click', () => showTime($('vcTime').options[$('
 $('vcTimeNext').addEventListener('click', () => showTime($('vcTime').options[$('vcTime').selectedIndex + 1]?.value));
 $('datetime').addEventListener('change', syncViewControls);
 $('vcStream').addEventListener('change', buildStreamlines);
+// Another critical relative humidity: the cloud fraction of the shown time again (the others follow when shown),
+// at most once per drawn frame while dragging
+let cloudRhQueued = false;
+$('vcCloudRh').addEventListener('input', () => {
+  $('vcCloudRhOut').textContent = `${cloudRhCritical()}%`;
+  if (cloudRhQueued || !state.grid?.cloud) return;
+  cloudRhQueued = true;
+  requestAnimationFrame(() => {
+    cloudRhQueued = false;
+    if (state.grid?.cloud) showGrid(state.grid);
+  });
+});
 for (const id of ['renderMode', 'volStyle', 'volWidth']) $(id).addEventListener('input', scheduleStreamlines);
 $('vcRender').addEventListener('change', () => {
   const v = $('vcRender').value;
@@ -3946,26 +5920,42 @@ $('vcDensity').addEventListener('input', () => {
 $('volDensity').addEventListener('input', syncViewControls);
 $('vcVscale').addEventListener('input', () => {
   $('vscale').value = $('vcVscale').value;
+  $('vcVscale').blur(); // the keys work right away (a focused field would take them)
   applyVScale();
 });
 $('bordersOn').addEventListener('change', () => (mapGroup.visible = $('bordersOn').checked));
+// The plain ground colour (base map Plain ground) on a map material, with the map brightness; shade: darker parts
+function plainGround(mat, shade) {
+  mat.userData.plain = shade;
+  groundColour(mat, (c) => c.set(PLAIN_GROUND).multiplyScalar(Number($('mapBrightness').value) * shade));
+  requestRender();
+}
 $('baseLayer').addEventListener('change', () => { buildGround(); buildEarth(); });
 $('earthOn').addEventListener('change', buildEarth);
 $('mapBrightness').addEventListener('input', () => {
   const mat = groundGroup.children[0]?.material;
-  if (mat?.map) mat.color.setScalar(Number($('mapBrightness').value));
+  if (mat?.map) groundColour(mat, (c) => c.setScalar(Number($('mapBrightness').value)));
   const earthMat = earthGroup.children[0]?.material;
-  if (earthMat?.map) earthMat.color.setScalar(Number($('mapBrightness').value) * EARTH_BRIGHTNESS);
+  for (const m of [mat, earthMat]) if (m?.userData.plain) plainGround(m, m.userData.plain);
+  if (earthMat?.map) groundColour(earthMat, (c) => c.setScalar(Number($('mapBrightness').value) * EARTH_BRIGHTNESS));
 });
 $('gridOn').addEventListener('change', buildGridCells);
 $('skyOn').addEventListener('change', () => (skyGroup.visible = celestialGroup.visible = $('skyOn').checked));
 $('sunOn').addEventListener('change', updateSun);
+// Realistic light needs the sun, and shows in the sky: both come on with it
+$('realLightOn').addEventListener('change', () => {
+  if ($('realLightOn').checked) {
+    if (!$('skyOn').checked) { $('skyOn').checked = true; $('skyOn').dispatchEvent(new Event('change')); }
+    if (!$('sunOn').checked) { $('sunOn').checked = true; updateSun(); }
+  }
+  requestRender();
+});
 // Local cache: the limit is remembered in this browser
 try { const v = localStorage.getItem('localCache'); if (v != null && [...$('localCache').options].some((o) => o.value === v)) $('localCache').value = v; } catch { /* default */ }
 $('localCache').addEventListener('change', async () => {
   try { localStorage.setItem('localCache', $('localCache').value); } catch { /* not remembered */ }
   // Off keeps what is stored (Clear removes it); a lower limit drops the oldest times right away
-  if (localCacheLimit() > 0) try { await evictFrames(localCacheLimit()); } catch { /* not available */ }
+  if (localCacheLimit() > 0) try { await evictFrames(await storeLimit(localCacheLimit())); } catch { /* not available */ }
   updateLocalCacheInfo(0);
 });
 // Clear: the local cache and the times in memory, so Load gets them from the server again (the shown time stays
@@ -4011,13 +6001,435 @@ setInterval(backgroundLoadTick, 1000);
 $('bgLoad').checked = false;
 try { localStorage.removeItem('bgLoad'); } catch { /* nothing stored */ }
 
-$('vcTour').addEventListener('change', () => ($('vcTour').checked ? startTour() : stopTour()));
+// Move (view bar): orbiting with the mouse, flying with the keys, walking or flying around, one at a time. The keys
+// and the mouse still change it by themselves (a flight key flies, the mouse orbits again), and it follows.
+const moveMode = () => (walk.active ? 'walk' : tour.active ? (tour.plane ? 'tour-plane' : tour.slow ? 'tour-slow' : 'tour') : flight.active ? 'fly' : look.active ? 'look' : 'orbit');
+let hintMode = '';
+function syncMoveMode() {
+  const sel = $('vcMode'), mode = moveMode();
+  if (sel !== document.activeElement && sel.value !== mode) sel.value = mode;
+  if (mode !== hintMode) { // the key help goes with it
+    hintMode = mode;
+    showKeysHint();
+  }
+}
+$('vcMode').addEventListener('change', () => {
+  const mode = $('vcMode').value;
+  $('vcMode').blur(); // the keys work right away (a focused field would take them)
+  if (mode === 'walk') startWalk(); // ends flying around and flying itself
+  else if (mode === 'tour-plane') startTour(true);
+  else if (mode === 'tour' || mode === 'tour-slow') {
+    tour.slow = mode === 'tour-slow';
+    if (!tour.active || tour.plane) startTour(); // ends walking and flying; already flying around: only the pace changes
+  }
+  else {
+    if (mode !== 'fly') mouseMode = mode; // 'orbit' or 'look': what the mouse does from now on, also after flying or walking
+    stopWalk();
+    stopTour();
+    if (mode === 'fly') startFlight();
+    else {
+      endFlight();
+      if (mode === 'look') startLook(); else leaveLook();
+    }
+  }
+  syncMoveMode(); // also when it could not start (no data yet)
+  requestRender();
+});
+$('vcWalkSpeed').addEventListener('change', () => $('vcWalkSpeed').blur());
+$('vcWalkVisibility').addEventListener('change', () => {
+  $('vcWalkVisibility').blur();
+  requestRender(); // the haze follows in updateHaze
+});
+// Another eye height: rises or sinks to it (see walkStep)
+$('vcWalkHeight').addEventListener('change', () => {
+  $('vcWalkHeight').blur();
+  walk.falling = walk.active;
+  requestRender();
+});
 
 $('globeOn').addEventListener('change', () => {
   if (!state.grid) return;
+  if ($('globeOn').checked && !globeFits()) {
+    setStatus(`The globe is not available on a ${state.grid.proj.name} grid: the view stays flat. Choose EPSG:4326 under Grid and load again for the globe.`);
+  }
+  // The same place, height and direction in the other projection, walking, flying or orbiting
+  const pose = state.geo ? flatPose() : null, wasGlobe = !!globe;
   rebuildAll();
-  fitCamera(); // the view around the data, flat or curved
+  if (!pose || !!globe === wasGlobe) return;
+  applyFlatPose(pose);
+  requestRender();
 });
+
+// The camera's place and direction as they are in the flat scene (x, y over the map, z up), whatever the projection:
+// on the globe the place from where it is on the Earth, the direction from the local axes there
+const poseTmp = { m: new THREE.Matrix4(), ex: new THREE.Vector3(), ey: new THREE.Vector3(), up: new THREE.Vector3() };
+// The turn from the flat scene's axes to the directions of x, y and up at a scene point (none in the flat scene)
+function localAxes(p, out = new THREE.Quaternion()) {
+  if (!globe) return out.identity();
+  const { m, ex, ey, up } = poseTmp;
+  const u = globe.unplace(p.x, p.y, p.z);
+  const a = globe.place(u.x, u.y, u.height), b = globe.place(u.x + 1, u.y, u.height);
+  upAt(p, up);
+  ex.set(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+  ex.addScaledVector(up, -ex.dot(up)).normalize();
+  ey.crossVectors(up, ex);
+  return out.setFromRotationMatrix(m.makeBasis(ex, ey, up));
+}
+function flatPose() {
+  const toFlat = (p) => {
+    if (!globe) return p.clone();
+    const u = globe.unplace(p.x, p.y, p.z);
+    return new THREE.Vector3(u.x, u.y, u.height * globe.vscale);
+  };
+  const back = localAxes(camera.position).invert();
+  return {
+    position: toFlat(camera.position), target: toFlat(controls.target),
+    quaternion: camera.quaternion.clone().premultiply(back), heading: walk.fwd.clone().applyQuaternion(back),
+  };
+}
+function applyFlatPose(pose) {
+  const fromFlat = (v, out) => (globe ? out.fromArray(globe.place(v.x, v.y, v.z / globe.vscale)) : out.copy(v));
+  fromFlat(pose.position, camera.position);
+  fromFlat(pose.target, controls.target);
+  const axes = localAxes(camera.position);
+  camera.quaternion.copy(pose.quaternion).premultiply(axes);
+  walk.fwd.copy(pose.heading).applyQuaternion(axes);
+  if (walk.active) levelHeading();
+  if (flight.active) flight.q.copy(camera.quaternion);
+  setOrbitUp(globe && earthCentred() ? northAxis() : SCENE_Z);
+  if (!globe) {
+    // The flat view's clip planes, as fitCamera sets them (on the globe they follow the camera, see fitClipPlanes)
+    const { ext, zmin, zmax } = state.geo, d = Math.max(ext, (zmax - zmin) * vscale()) * 1.5;
+    fitNear = d / 500;
+    camera.far = d * 20;
+    camera.updateProjectionMatrix();
+  }
+  if (layersLifted) walkLayers(true);
+  if (look.active) startLook(); // from the camera as it is now
+}
+
+// ---------------------------------------------------------------- extra layers
+// Other parameters drawn in the same view as the main one (Extra layers in the panel): each as a volume filled
+// above or below a value with its own colour map and density, or as an isosurface in its own colour. E.g. the wind
+// speed above 80 kt in turbo colours, the jet stream, over the clouds in greys. A layer's parameter is any of the
+// collection (loaded along with the main one: see buildRequest) or a derived one of the loaded data.
+// A volume layer has its own material, textures and box, like the main volume (see buildVolume), and shares with it
+// what is the same for all: the grid, the camera, the haze, the globe and the blend between two times, so its
+// in-between frames come along (as plain blends). Which of the volumes is drawn first is by which is further from
+// the camera's height (see orderVolumes): they are drawn one after the other, not through each other.
+const layerGroup = new THREE.Group();
+dataGroup.add(layerGroup);
+const LAYER_SHARED_UNIFORMS = ['blend', 'steps', 'lightDir', 'sunScene', 'lightKm', 'nightLight', 'texSize', 'gBoxMin', 'gBoxSize', 'gFx', 'gFy', 'gUp', 'gR', 'gVscale',
+  'gGrid0', 'gK', 'gFlat0', 'gFlatSize', 'gRotated', 'gPole', 'gStereo', 'fogFade', 'fogEye', 'fogUp', 'fogStretch', 'fogTop',
+  'fogEyeH', 'fogGround', 'localToWorld'];
+const LAYER_COLORS = ['#ff5a4d', '#4dd2ff', '#b6ff4d', '#ffd24d'];
+const LAYER_DERIVED = { [CLOUD_PARAM]: ['cloud fraction (derived)', '%'], [CLOUD_RH_PARAM]: ['relative humidity (derived)', '%'] };
+const layerIsVolume = (layer) => layer.type !== 'iso';
+const layerUnit = (param) => LAYER_DERIVED[param]?.[1] ?? paramUnit(param);
+
+function addLayer(settings = {}) {
+  // It starts with a parameter that is loaded already and not the one shown, if there is one: nothing is loaded
+  // until you choose another
+  const names = Object.keys(state.collection?.parameter_names || {});
+  const loaded = names.filter((id) => state.grid?.data[id] && id !== state.grid.param && !state.layers.some((l) => l.param === id));
+  const layer = {
+    param: settings.param ?? loaded[0] ?? names[0] ?? '', type: settings.type ?? 'vol-0',
+    value: settings.value ?? null, colormap: settings.colormap ?? 'turbo', color: settings.color ?? LAYER_COLORS[state.layers.length % LAYER_COLORS.length],
+    density: settings.density ?? 1, material: null, mesh: null, tex: null, tex2: null, nextGrid: null, geo: null, iso: null, isoFor: null,
+  };
+  const row = document.createElement('div');
+  row.className = 'layer-row';
+  row.innerHTML = `
+    <select class="l-param" title="The parameter of this layer"></select>
+    <select class="l-type" title="How it is drawn">
+      <option value="vol-0">Volume – fill above</option>
+      <option value="vol-1">Volume – fill below</option>
+      <option value="iso">Isosurface</option>
+    </select>
+    <div class="l-line">
+      <input class="l-value" type="number" step="any" title="The value it is filled above or below, or of the isosurface">
+      <span class="l-unit muted"></span>
+      <select class="l-cmap" title="Colour map, stretched over the values that are filled"></select>
+      <input class="l-color" type="color" title="Colour of the isosurface">
+      <input class="l-density" type="range" min="-1.3" max="1.3" step="0.01" title="Density of the volume">
+      <button class="icon l-remove" title="Remove this layer">×</button>
+    </div>
+    <div class="l-info"></div>`;
+  const el = Object.fromEntries(['param', 'type', 'value', 'unit', 'cmap', 'color', 'density', 'remove', 'info'].map((k) => [k, row.querySelector(`.l-${k}`)]));
+  layer.el = el;
+  for (const name of COLORMAP_NAMES) el.cmap.append(option(name, name));
+  el.type.value = layer.type;
+  el.cmap.value = layer.colormap;
+  el.color.value = layer.color;
+  el.density.value = Math.log10(layer.density);
+  el.param.addEventListener('change', () => {
+    layer.param = el.param.value;
+    layer.value = null; // a value that suits the new parameter, once it is there
+    // Loaded with the others when it is not there yet (from the caches when it was before)
+    if (state.grid?.data[layer.param]) { buildLayers(); requestRender(); } else loadData();
+  });
+  el.type.addEventListener('change', () => { layer.type = el.type.value; buildLayers(); requestRender(); });
+  let valueTimer = 0;
+  el.value.addEventListener('input', () => {
+    if (!Number.isFinite(el.value.valueAsNumber)) return;
+    layer.value = el.value.valueAsNumber;
+    if (layerIsVolume(layer)) { setLayerUniforms(layer); requestRender(); return; }
+    clearTimeout(valueTimer); // an isosurface is computed on the main thread: once the typing stops
+    valueTimer = setTimeout(() => { buildLayers(); requestRender(); }, 200);
+  });
+  el.cmap.addEventListener('change', () => { layer.colormap = el.cmap.value; setLayerUniforms(layer); requestRender(); });
+  el.color.addEventListener('input', () => { layer.color = el.color.value; layer.iso?.material.color.set(layer.color); requestRender(); });
+  el.density.addEventListener('input', () => { layer.density = 10 ** Number(el.density.value); setLayerUniforms(layer); requestRender(); });
+  el.remove.addEventListener('click', () => {
+    disposeLayer(layer);
+    row.remove();
+    state.layers.splice(state.layers.indexOf(layer), 1);
+    requestRender();
+  });
+  $('layerList').append(row);
+  state.layers.push(layer);
+  fillLayerParams();
+  buildLayers();
+  requestRender();
+  return layer;
+}
+
+// The parameters a layer can be of: those of the collection, and the derived ones of the loaded data
+function fillLayerParams() {
+  const names = state.collection?.parameter_names || {};
+  const choices = [
+    ...Object.entries(names).map(([id, p]) => [id, `${p.label || id}${paramUnit(id) ? ` [${paramUnit(id)}]` : ''}`]),
+    ...Object.entries(LAYER_DERIVED).filter(([id]) => state.grid?.data[id]).map(([id, [label, unit]]) => [id, `${label} [${unit}]`]),
+  ];
+  for (const layer of state.layers) {
+    const sel = layer.el.param;
+    if (sel === document.activeElement) continue;
+    sel.innerHTML = '';
+    for (const [id, text] of choices) sel.append(option(id, text));
+    if (!choices.some(([id]) => id === layer.param)) sel.append(option(layer.param, `${layer.param} (not in this collection)`));
+    sel.value = layer.param;
+  }
+}
+
+function disposeLayerVolume(layer) {
+  if (layer.mesh) {
+    layerGroup.remove(layer.mesh);
+    layer.mesh.geometry.dispose();
+  }
+  layer.tex?.dispose();
+  layer.tex2?.dispose();
+  layer.mesh = layer.tex = layer.tex2 = layer.nextGrid = layer.geo = null;
+}
+function disposeLayerIso(layer) {
+  if (!layer.iso) return;
+  layerGroup.remove(layer.iso);
+  layer.iso.geometry.dispose();
+  layer.iso.material.dispose();
+  layer.iso = layer.isoFor = null;
+}
+function disposeLayer(layer) {
+  disposeLayerVolume(layer);
+  disposeLayerIso(layer);
+  layer.material?.uniforms.cmap.value.dispose();
+  layer.material?.dispose();
+  layer.material = null;
+}
+
+// Lowest and highest value of a field of the shown grid (kept with the grid)
+function fieldRange(g, param) {
+  const kept = (g.ranges ??= {})[param];
+  if (kept?.of === g.data[param]) return kept.range;
+  let lo = Infinity, hi = -Infinity;
+  for (const v of g.data[param]) {
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  }
+  const range = lo <= hi ? [lo, hi] : [0, 1];
+  g.ranges[param] = { of: g.data[param], range };
+  return range;
+}
+
+// The settings of a volume layer in its shader: filled above or below its value, coloured over what is filled
+function setLayerUniforms(layer) {
+  const u = layer.material?.uniforms;
+  if (!u || !state.grid?.data[layer.param] || layer.value == null) return;
+  const [lo, hi] = fieldRange(state.grid, layer.param), below = layer.type === 'vol-1';
+  u.style.value = below ? 1 : 0;
+  u.isoCount.value = 1;
+  u.isoValues.value[0] = layer.value;
+  u.width.value = Number($('volWidth').value);
+  u.density.value = layer.density;
+  u.useCmap.value = 1;
+  u.cmin.value = below ? lo : layer.value;
+  u.cmax.value = below ? layer.value : hi;
+  if (u.cmap.value.userData.name !== layer.colormap) {
+    u.cmap.value.dispose();
+    u.cmap.value = makeColormapTexture(layer.colormap);
+    u.cmap.value.userData.name = layer.colormap;
+  }
+}
+
+// All layers for the shown grid: called with every shown time (rebuildAll) and when a layer changes
+function buildLayers() {
+  const g = state.grid;
+  fillLayerParams();
+  for (const layer of state.layers) {
+    const { el } = layer, field = g?.data[layer.param], volume = layerIsVolume(layer);
+    el.cmap.hidden = el.density.hidden = !volume;
+    el.color.hidden = volume;
+    el.unit.textContent = layerUnit(layer.param);
+    if (!field || g.nz < 2) {
+      disposeLayerVolume(layer);
+      disposeLayerIso(layer);
+      el.info.textContent = !g ? '' : field ? 'need ≥ 2 levels' : state.collection?.parameter_names?.[layer.param] ? 'not loaded yet: press Load' : 'not in the loaded data';
+      continue;
+    }
+    const [lo, hi] = fieldRange(g, layer.param);
+    if (layer.value == null) {
+      // A value that shows something: well into the upper half of what there is
+      layer.value = Number((lo + 0.6 * (hi - lo)).toPrecision(2));
+      if (el.value !== document.activeElement) el.value.value = layer.value;
+    } else if (el.value !== document.activeElement && el.value.valueAsNumber !== layer.value) el.value.value = layer.value;
+    el.info.textContent = `range ${fmt(lo)} … ${fmt(hi)} ${layerUnit(layer.param)}`;
+    if (volume) {
+      disposeLayerIso(layer);
+      buildLayerVolume(layer, g, field);
+    } else {
+      disposeLayerVolume(layer);
+      buildLayerIso(layer, g, field);
+    }
+  }
+}
+
+function buildLayerVolume(layer, g, field) {
+  if (!layer.material) {
+    layer.material = createVolumeMaterial({
+      cmap: { value: makeColormapTexture(layer.colormap) }, vmin: { value: 0 }, vmax: { value: 1 },
+      isoValues: { value: [0, 0, 0, 0] }, isoColors: { value: [0, 1, 2, 3].map(() => new THREE.Vector3(1, 1, 1)) },
+    });
+    layer.material.uniforms.cmap.value.userData.name = layer.colormap;
+    for (const name of LAYER_SHARED_UNIFORMS) layer.material.uniforms[name] = volumeUniforms[name];
+  }
+  const u = layer.material.uniforms, same = layer.geo === state.geo;
+  if (same && layer.tex2 && layer.nextGrid === g) {
+    // The next time was already there for the in-between frames: the textures swap roles
+    [layer.tex, layer.tex2] = [layer.tex2, layer.tex];
+  } else {
+    const { pz, zmin, zmax } = state.geo;
+    const placedByHeight = g.vkind === 'pressure' || g.vkind === 'height' || (g.vmode === 'pressure' && !!g.data[g.pressureParam]);
+    const vol = resampleVolume(field, g.nx, g.ny, g.nz, pz, zmin, zmax, !placedByHeight, same ? layer.tex?.image.data : null);
+    if (layer.tex && vol.data === layer.tex.image.data) layer.tex.needsUpdate = true;
+    else {
+      layer.tex?.dispose();
+      layer.tex = createVolumeTexture(vol, g.nx, g.ny);
+    }
+    volumeUniforms.texSize.value.set(g.nx, g.ny, vol.depth); // as the main volume's (also when that is not drawn)
+  }
+  layer.nextGrid = null;
+  layer.geo = state.geo;
+  u.vol.value = layer.tex;
+  u.vol2.value = layer.tex2 ?? layer.tex;
+  if (!layer.mesh) {
+    layer.mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), layer.material);
+    layer.mesh.renderOrder = 10;
+    layerGroup.add(layer.mesh);
+  }
+  placeVolumeMesh(layer.mesh, g);
+  setLayerUniforms(layer);
+}
+
+// The next time of the volume layers, for the in-between frames of the main volume (see prepareVolumeBlend): the
+// blend between the two is shared. A layer whose parameter the next time lacks blends with itself.
+function prepareLayersBlend(next) {
+  const { pz, zmin, zmax } = state.geo;
+  const placedByHeight = next.vkind === 'pressure' || next.vkind === 'height' || (next.vmode === 'pressure' && !!next.data[next.pressureParam]);
+  for (const layer of state.layers) {
+    if (!layer.mesh || !layer.tex) continue;
+    const field = next.data[layer.param], u = layer.material.uniforms;
+    u.vol2.value = layer.tex;
+    layer.nextGrid = null;
+    if (!field) continue;
+    const vol = resampleVolume(field, next.nx, next.ny, next.nz, pz, zmin, zmax, !placedByHeight, layer.tex2?.image.data);
+    if (vol.depth !== layer.tex.image.depth) continue;
+    if (layer.tex2 && vol.data === layer.tex2.image.data) layer.tex2.needsUpdate = true;
+    else {
+      layer.tex2?.dispose();
+      layer.tex2 = createVolumeTexture(vol, next.nx, next.ny);
+    }
+    u.vol2.value = layer.tex2;
+    layer.nextGrid = next;
+  }
+}
+
+// An isosurface layer: computed here (not in the worker, which holds the main parameter), when its grid, value or
+// parameter changed
+function buildLayerIso(layer, g, field) {
+  const key = `${(g.uid ??= ++gridUid)}:${layer.param}:${layer.value}:${g.vmode}:${globe ? globe.vscale : 'flat'}`;
+  if (layer.iso && layer.isoFor === key && layer.geo === state.geo) return;
+  disposeLayerIso(layer);
+  layer.geo = state.geo;
+  layer.isoFor = key;
+  const { px, py, pz } = state.geo, t0 = performance.now();
+  let r;
+  try {
+    r = marchingCubes(field, g.nx, g.ny, g.nz, layer.value, px, py, pz);
+  } catch (e) {
+    console.error(e);
+    layer.el.info.textContent = `isosurface failed: ${e.message}`;
+    return;
+  }
+  const tris = r.indices.length / 3;
+  layer.el.info.textContent += tris ? ` · ${tris.toLocaleString()} triangles · ${(performance.now() - t0).toFixed(0)} ms` : ' · value not crossed';
+  if (!tris) return;
+  if (globe) {
+    // Normals first: they are turned at the flat position of their vertex
+    const P = r.positions, N = r.normals, out = [];
+    for (let n = 0; n < P.length; n += 3) {
+      globe.mapNormal(P[n], P[n + 1], P[n + 2], N[n], N[n + 1], N[n + 2], out);
+      N[n] = out[0]; N[n + 1] = out[1]; N[n + 2] = out[2];
+    }
+    placeAll(P);
+  }
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.BufferAttribute(r.positions, 3));
+  geom.setIndex(new THREE.BufferAttribute(r.indices, 1));
+  geom.setAttribute('normal', new THREE.BufferAttribute(r.normals, 3));
+  const opacity = Number($('isoOpacity').value);
+  layer.iso = new THREE.Mesh(geom, new THREE.MeshStandardMaterial({
+    color: layer.color, roughness: 0.55, metalness: 0.05, side: THREE.DoubleSide, transparent: opacity < 1, opacity,
+  }));
+  layerGroup.add(layer.iso);
+}
+
+// Per drawn frame: the camera in every volume layer's box, and which volume is drawn first. They are drawn one
+// after the other, so the one further from the camera goes first: by the height where each has most to show
+// against the camera's (the jet stream is behind the clouds from the ground, and in front of them from above).
+function volumeHeight(g, param, value, below) {
+  const kept = (g.heights ??= {})[`${param}:${value}:${below}`];
+  if (kept?.geo === state.geo) return kept.z;
+  const field = g.data[param], { pz } = state.geo, step = Math.max(1, Math.floor(field.length / 60000));
+  let sum = 0, count = 0;
+  for (let n = 0; n < field.length; n += step) {
+    if (below ? field[n] < value : field[n] > value) { sum += pz[n]; count++; }
+  }
+  const z = count ? sum / count : (state.geo.zmin + state.geo.zmax) / 2;
+  g.heights[`${param}:${value}:${below}`] = { geo: state.geo, z };
+  return z;
+}
+function updateLayerCameras() {
+  const g = state.grid, volumes = state.layers.filter((layer) => layer.mesh);
+  if (!g || !volumes.length) return;
+  for (const layer of volumes) updateVolumeCamera(layer.mesh, camera);
+  // Heights in scene units as the camera's: above z = 0, or above the sphere on the globe
+  const s = globe ? globe.vscale : vscale(), eye = altitudeOf(camera.position);
+  const all = volumes.map((layer) => [layer.mesh, volumeHeight(g, layer.param, layer.value, layer.type === 'vol-1') * s]);
+  if (state.volume && volumeGroup.visible && state.isos[0]) {
+    all.push([state.volume.mesh, volumeHeight(g, g.param, state.isos[0].value, Number($('volStyle').value) === 1) * s]);
+  }
+  all.sort((a, b) => Math.abs(b[1] - eye) - Math.abs(a[1] - eye)); // the furthest first
+  all.forEach(([mesh], n) => { mesh.renderOrder = 10 + n; });
+}
+$('addLayer').addEventListener('click', () => addLayer());
 
 // Collapsible panel, remembered in this browser (storage may be unavailable, e.g. in a private window)
 function setPanelHidden(hidden) {
@@ -4030,6 +6442,12 @@ $('showPanel').addEventListener('click', () => setPanelHidden(false));
 try { if (localStorage.getItem('panelHidden') === '1') setPanelHidden(true); } catch { /* default: shown */ }
 $('boxOn').addEventListener('change', () => (boxGroup.visible = $('boxOn').checked));
 $('labelsOn').addEventListener('change', () => (labelGroup.visible = $('labelsOn').checked));
+$('groundGridOn').addEventListener('change', () => requestRender()); // read by walkLayers
+$('minimapOn').addEventListener('change', () => { minimap.key = ''; requestRender(); });
+$('knmiOn').addEventListener('change', () => {
+  placeKnmiTower();
+  requestRender();
+});
 $('resetView').addEventListener('click', fitCamera);
 
 // ---------------------------------------------------------------- start

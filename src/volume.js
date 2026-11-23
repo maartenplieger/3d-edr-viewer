@@ -162,12 +162,34 @@ export function resampleVolume(field, nx, ny, nz, pz, zmin, zmax, uniformLevels,
   return { data: out, depth };
 }
 
+// The colour of sunlight after its way through the air, for the shaders of the realistic light: by the sine of the
+// sun's elevation. The way is 1 air mass straight up and 40 at the horizon (Rozenberg's formula); blue is scattered
+// out of it most, so the low sun is orange and red.
+export const SUN_TINT_GLSL = /* glsl */ `
+  vec3 sunTint(float s) {
+    return exp(-vec3(0.05, 0.10, 0.22) / (s + 0.025 * exp(-11.0 * s)));
+  }`;
+export function sunTint(s) {
+  const airMass = 1 / (s + 0.025 * Math.exp(-11 * s));
+  return [0.05, 0.10, 0.22].map((tau) => Math.exp(-tau * airMass));
+}
+
 export function createVolumeMaterial(shared) {
   const uniforms = {
     ...shared, // cmap, vmin, vmax, isoValues, isoColors shared with the slice material
     vol: { value: null },
     vol2: { value: null }, // the next time, blended in by blend (0 … 1): in-between frames on the GPU
     blend: { value: 0 },
+    // Moving with the wind between the two times: the winds of vol and vol2 as small textures (how far the air moves
+    // per hour along x and y, in parts of the data's width and depth), and the hours between the two (0 = off:
+    // only blended). In between, vol is read where the air came from and vol2 where it goes to.
+    vel: { value: null },
+    vel2: { value: null },
+    advect: { value: 0 },
+    // 1: between two times the opacity and colour of each time's own value are mixed, instead of those of the mixed
+    // value. Drawn above a threshold, the mix of two different shapes is smaller than either (it shrinks half way
+    // and grows again); mixed this way each keeps its outline, and fades out or in.
+    dissolve: { value: 0 },
     texSize: { value: new THREE.Vector3(1, 1, 1) },
     // The value ranges per block of vol and vol2 (resampleVolume), set from the textures in updateVolumeCamera
     occ: { value: null },
@@ -179,6 +201,14 @@ export function createVolumeMaterial(shared) {
     occColScale: { value: new THREE.Vector2(1, 1) },
     occAll: { value: new THREE.Vector2(0, 0) }, // lowest and highest value of the whole volume (of both while blending)
     cameraLocal: { value: new THREE.Vector3() },
+    // With the camera inside the box (inside 1) the far side of the box is what is drawn, and its depth would be
+    // what the pixel is tested with against the rest of the scene. On the globe that far side lies hundreds of km
+    // below the Earth's surface under the camera (the box is around the curved data), so every cloud with the
+    // ground behind it would be dropped; flat, it lies a hair above the ground, which the depth cannot tell at a
+    // distance. So the pixel gets the depth of where its ray ends: leaving the data or reaching the ground, a
+    // little before it. projZ: the two numbers of the camera's projection that give a depth from a view distance.
+    inside: { value: 0 },
+    projZ: { value: new THREE.Vector2(-1, -1) },
     style: { value: 2 },
     isoCount: { value: 0 },
     width: { value: 1.5 },
@@ -189,6 +219,11 @@ export function createVolumeMaterial(shared) {
     cmax: { value: 1 },
     localToView: { value: new THREE.Matrix4() },
     lightDir: { value: new THREE.Vector3(-0.4, -0.6, 1.0).normalize() }, // in box space; the sun sets it
+    // Realistic light (define REAL_LIGHT, for clouds): the direction to the sun in the scene, the height in km of
+    // the bottom of the texture and of its whole depth, and how light the night is (1, more with the moon up)
+    sunScene: { value: new THREE.Vector3(0, 0, 1) },
+    lightKm: { value: new THREE.Vector2(0, 10) },
+    nightLight: { value: 1 },
     // Globe projection (define GLOBE): the box is the bounding box of the curved data; every sample is turned back
     // from the globe to the flat scene, and from there to texture coordinates. See globe.js.
     gBoxMin: { value: new THREE.Vector3() },
@@ -202,9 +237,24 @@ export function createVolumeMaterial(shared) {
     gK: { value: new THREE.Vector2(1, 1) }, // km per degree (kx, ky)
     gFlat0: { value: new THREE.Vector3() }, // flat scene x, y, z at texture coordinate 0
     gFlatSize: { value: new THREE.Vector3(1, 1, 1) }, // flat scene size of the texture
-    gRotated: { value: 0 }, // 1 on a rotated pole grid
-    gPole: { value: new THREE.Vector2() }, // lon_0 and o_lat_p of the rotated pole
+    gRotated: { value: 0 }, // 1 on a rotated pole grid, 2 on a polar stereographic one
+    gPole: { value: new THREE.Vector2() }, // lon_0 and o_lat_p of the rotated pole; lon_0 of a polar stereographic grid
+    gStereo: { value: new THREE.Vector3(1, 0, 1) }, // polar stereographic: k, the eccentricity and the sign (stereographic.js)
     ...THREE.UniformsUtils.clone(THREE.UniformsLib.fog),
+    // 0: the depth haze, linear between fogNear and fogFar by the view depth; 1: a visibility (the scene's fog is
+    // exponential then): the air's own fading, exp(-fogDensity × distance), by the real distance through the haze
+    fogFade: { value: 0 },
+    // With fogFade, the haze by the real distance from fogEye (world): the part along fogUp divided by fogStretch,
+    // as heights in the scene are stretched (a cloud 1 km up is 1 km away, not 5 km at 5 scene units per km), and
+    // only the part of the way in the haze, the layer from the ground up to fogTop km (high clouds show above it,
+    // and from above it you look down through it); fogEyeH: the eyes above the ground in km
+    fogTop: { value: 1.5 },
+    fogEyeH: { value: 0 },
+    fogGround: { value: 6371 }, // on the globe: the radius of the ground (scene units), heights count from there
+    fogEye: { value: new THREE.Vector3() },
+    fogUp: { value: new THREE.Vector3(0, 0, 1) },
+    fogStretch: { value: 1 },
+    localToWorld: { value: new THREE.Matrix4() },
   };
   return new THREE.ShaderMaterial({
     uniforms,
@@ -223,7 +273,11 @@ export function createVolumeMaterial(shared) {
       }`,
     fragmentShader: /* glsl */ `
       precision highp sampler3D;
-      uniform sampler3D vol, vol2, occ, occ2;
+      uniform sampler3D vol, vol2, occ, occ2, vel, vel2;
+      uniform float advect, dissolve, inside;
+      uniform vec2 projZ;
+      // Where to read the two times for the sample at hand (texture coordinates added to its own): see windAt
+      vec3 advA = vec3(0.0), advB = vec3(0.0);
       uniform sampler2D occCol, occCol2;
       uniform vec3 occScale, occReach;
       uniform vec2 occColScale, occAll;
@@ -240,6 +294,7 @@ export function createVolumeMaterial(shared) {
         uniform vec3 gBoxMin, gBoxSize, gFx, gFy, gUp, gFlat0, gFlatSize;
         uniform vec2 gGrid0, gK, gPole;
         uniform float gR, gVscale, gRotated;
+        uniform vec3 gStereo;
         // Cosine and sine of the rotated pole's colatitude (xy) and of its lon_0 (zw): the same for every sample
         // of a ray, so worked out once per pixel (in main)
         vec4 poleTrig;
@@ -251,7 +306,18 @@ export function createVolumeMaterial(shared) {
           float r = length(e);
           vec3 u = e / r; // (cos lat cos lon, cos lat sin lon, sin lat)
           vec2 g;
-          if (gRotated > 0.5) {
+          if (gRotated > 1.5) {
+            // lon/lat → polar stereographic x, y (in the grid's unit), as stereographic.js toRot, from the direction
+            // itself: with s the sine of the latitude (towards the grid's pole), tan(45° − lat/2) is cos lat / (1 + s),
+            // and cos lat times the cosine and sine of lon − lon_0 are u turned by lon_0. The far hemisphere runs
+            // off to infinity: held at 60° beyond the equator, as there
+            float s = max(gStereo.z * u.z, -0.866);
+            float cx = u.x * poleTrig.z + u.y * poleTrig.w, cy = u.y * poleTrig.z - u.x * poleTrig.w;
+            float e = gStereo.y;
+            float scale = gStereo.x / ((1.0 + s) * pow((1.0 - e * s) / (1.0 + e * s), 0.5 * e));
+            vec3 flatPoint = vec3((vec2(cy, -gStereo.z * cx) * scale - gGrid0) * gK, (r - gR) / gVscale);
+            return (flatPoint - gFlat0) / gFlatSize;
+          } else if (gRotated > 0.5) {
             // lon/lat → rotated lon/lat, as rotpole.js toRot, from the direction itself instead of its angles:
             // cos lat cos(lon - lon_0) and cos lat sin(lon - lon_0) are u turned by lon_0
             float cx = u.x * poleTrig.z + u.y * poleTrig.w, cy = u.y * poleTrig.z - u.x * poleTrig.w;
@@ -268,9 +334,53 @@ export function createVolumeMaterial(shared) {
       #endif
       varying vec3 vOrigin;
       varying vec3 vDirection;
+      #ifdef REAL_LIGHT
+        uniform vec3 sunScene;
+        uniform vec2 lightKm;
+        uniform float nightLight;
+        ${SUN_TINT_GLSL}
+        // A cloud in the light of the sun and the sky. albedo: its own colour; grad: towards more cloud, so away
+        // from it is where its surface faces; sunL: the direction to the sun in the directions of the data (east,
+        // north, up); sunUp: the sine of the sun's elevation there; km: the height.
+        // From up there the horizon lies lower (by the angle √(2h/R)), so a cloud is still in the sun after it set
+        // on the ground, in light that came a long way through the air: red, and from below. The sky adds its own
+        // light: blue-grey by day, dim and blue in the twilight, next to nothing at night.
+        vec3 cloudLight(vec3 albedo, vec3 grad, vec3 sunL, float sunUp, float km) {
+          float se = sunUp + sqrt(max(km, 0.0) / 3185.5);
+          vec3 sunC = sunTint(max(se, 0.0)) * smoothstep(-0.015, 0.035, se);
+          sunC /= 0.35 + 0.65 * max(sunC.r, 0.001); // the eye gets used to the dim red light of a low sun
+          float len = length(grad);
+          float facing = len > 1e-4 ? dot(-grad / len, normalize(sunL)) : 0.0;
+          vec3 sky = mix(vec3(0.030, 0.036, 0.052) * nightLight,
+            mix(vec3(0.16, 0.20, 0.33), vec3(0.42, 0.47, 0.56), smoothstep(-0.05, 0.3, sunUp)), smoothstep(-0.3, -0.03, sunUp));
+          return albedo * (sky + sunC * (0.55 + 0.45 * facing));
+        }
+      #endif
       #ifdef USE_FOG
         uniform vec3 fogColor;
-        uniform float fogNear, fogFar;
+        uniform float fogNear, fogFar, fogDensity, fogFade, fogStretch, fogTop, fogEyeH, fogGround;
+        uniform vec3 fogEye, fogUp;
+        uniform mat4 localToWorld;
+        // The haze distance of a box position: its view depth, or with fogFade its real distance (see fogStretch)
+        float hazeDistance(vec3 boxPos) {
+          if (fogFade < 0.5) return -(localToView * vec4(boxPos, 1.0)).z;
+          #ifdef GLOBE
+            // On the globe heights are above the sphere (the vertical turns with the distance), the distance over
+            // the map is the one along the sphere
+            vec3 centre = vec3(0.0, 0.0, -gR);
+            vec3 ps = (localToWorld * vec4(boxPos, 1.0)).xyz - centre, pe = fogEye - centre;
+            float up = (length(ps) - fogGround) / fogStretch - fogEyeH; // km above the eyes, real
+            float d = length(vec2(length(normalize(ps) - normalize(pe)) * gR, up));
+          #else
+            vec3 w = (localToWorld * vec4(boxPos, 1.0)).xyz - fogEye;
+            float up = dot(w, fogUp) / fogStretch; // km above the eyes, real
+            float d = length(vec2(length(w - dot(w, fogUp) * fogUp), up));
+          #endif
+          // The part of the straight way that is in the layer of haze, between the heights of the eyes and the sample
+          float h1 = fogEyeH + up;
+          float inside = max(min(max(fogEyeH, h1), fogTop) - max(min(fogEyeH, h1), 0.0), 0.0);
+          return abs(up) > 1e-4 ? d * inside / abs(up) : (fogEyeH < fogTop ? d : 0.0);
+        }
       #endif
 
       #ifdef GLOBE
@@ -302,9 +412,9 @@ export function createVolumeMaterial(shared) {
       // Value at p (averaged over valid neighbours only); valid receives the validity weight.
       float sampleVol(vec3 p, out float valid) {
         vec3 tc = (p * (texSize - 1.0) + 0.5) / texSize;
-        vec2 s = texture(vol, tc).rg;
+        vec2 s = texture(vol, tc + advA).rg;
         // Between two times: both (value × validity, validity) pairs mixed, so where only one has data that one counts
-        if (blend > 0.0) s = mix(s, texture(vol2, tc).rg, blend);
+        if (blend > 0.0) s = mix(s, texture(vol2, tc + advB).rg, blend);
         valid = s.g;
         return s.r / max(s.g, 1e-4);
       }
@@ -350,10 +460,10 @@ export function createVolumeMaterial(shared) {
       // Nothing is drawn anywhere near p: within occReach texels along every axis, by the value range around p's
       // block. Between two times the value is between theirs.
       bool nothingNear(vec3 p) {
-        vec3 oc = (p * (texSize - 1.0) + 0.5) * occScale;
+        vec3 oc = ((p + advA) * (texSize - 1.0) + 0.5) * occScale;
         vec2 r = texture(occ, oc).rg; // lowest, highest
         if (blend > 0.0) {
-          vec2 r2 = texture(occ2, oc).rg;
+          vec2 r2 = texture(occ2, ((p + advB) * (texSize - 1.0) + 0.5) * occScale).rg;
           r = vec2(min(r.x, r2.x), max(r.y, r2.y));
         }
         return nothingIn(r);
@@ -361,13 +471,36 @@ export function createVolumeMaterial(shared) {
       // The same for whole columns: nothing is drawn within COLUMN_REACH texels along x and y, at any height
       const float COLUMN_REACH = 31.0;
       bool nothingInColumns(vec3 p) {
-        vec2 oc = (p.xy * (texSize.xy - 1.0) + 0.5) * occColScale;
+        vec2 oc = ((p.xy + advA.xy) * (texSize.xy - 1.0) + 0.5) * occColScale;
         vec2 r = texture(occCol, oc).rg;
         if (blend > 0.0) {
-          vec2 r2 = texture(occCol2, oc).rg;
+          vec2 r2 = texture(occCol2, ((p.xy + advB.xy) * (texSize.xy - 1.0) + 0.5) * occColScale).rg;
           r = vec2(min(r.x, r2.x), max(r.y, r2.y));
         }
         return nothingIn(r);
+      }
+
+      // Moving with the wind between two times: the first time is read where the air at p came from since then, the
+      // second where it will have gone to by then, each by its own wind there. Called for every sample, before
+      // anything is read at p.
+      void windAt(vec3 p) {
+        if (advect == 0.0 || blend <= 0.0) return;
+        vec3 tc = (p * (texSize - 1.0) + 0.5) / texSize;
+        advA = vec3(-texture(vel, tc).rg * (advect * blend), 0.0);
+        advB = vec3(texture(vel2, tc).rg * (advect * (1.0 - blend)), 0.0);
+      }
+
+      // Opacity and colour at p, where the value is v: of v, or with dissolve between two times those of each
+      // time's own value, mixed
+      float transferAt(vec3 p, float v, out vec3 col) {
+        if (dissolve < 0.5 || blend <= 0.0) return transfer(v, col);
+        vec3 tc = (p * (texSize - 1.0) + 0.5) / texSize;
+        vec2 sa = texture(vol, tc + advA).rg, sb = texture(vol2, tc + advB).rg;
+        vec3 ca = isoColors[0], cb = isoColors[0];
+        float wa = sa.g > 0.5 ? transfer(sa.r / sa.g, ca) * (1.0 - blend) : 0.0;
+        float wb = sb.g > 0.5 ? transfer(sb.r / sb.g, cb) * blend : 0.0;
+        col = wa + wb > 0.0 ? (ca * wa + cb * wb) / (wa + wb) : ca;
+        return wa + wb;
       }
 
       void main() {
@@ -380,6 +513,13 @@ export function createVolumeMaterial(shared) {
         if (b.x > b.y) discard;
         if (nothingIn(occAll)) discard; // nothing of the whole volume is drawn, e.g. a threshold above its highest value
         b.x = max(b.x, 0.0);
+        // The depth this pixel is tested with (see inside): of the end of its ray, half a percent before it
+        if (inside > 0.5) {
+          float zView = (localToView * vec4(vOrigin + d * (b.y * 0.995), 1.0)).z;
+          gl_FragDepth = clamp(0.5 * (projZ.x * zView + projZ.y) / (-zView) + 0.5, 0.0, 1.0);
+        } else {
+          gl_FragDepth = gl_FragCoord.z;
+        }
         #ifdef GLOBE
           float poleColat = radians(90.0 - gPole.y), poleLon = radians(gPole.x);
           poleTrig = vec4(cos(poleColat), sin(poleColat), cos(poleLon), sin(poleLon));
@@ -415,6 +555,7 @@ export function createVolumeMaterial(shared) {
           #ifdef GLOBE
             vec3 pb = p; // the box position, for the haze depth
             p = globeToTex(pb);
+            windAt(p);
             vec3 stepTex = p - prevTex;
             float stepLen = min(length(stepTex), 0.1); // capped: across the date line the texture x jumps
             prevTex = p;
@@ -456,6 +597,7 @@ export function createVolumeMaterial(shared) {
               }
             }
           #else
+            windAt(p);
             if (columnSteps > 1.5 && nothingInColumns(p)) { t += dt * columnSteps; continue; }
             if (jumpSteps > 1.5 && nothingNear(p)) { t += dt * jumpSteps; continue; }
           #endif
@@ -463,25 +605,41 @@ export function createVolumeMaterial(shared) {
           float v = sampleVol(p, valid);
           if (valid > 0.5) {
             vec3 col;
-            float a = transfer(v, col);
+            float a = transferAt(p, v, col);
             if (a > 0.004) {
               // Forward differences: three samples instead of six, for the shading only
               vec3 grad = vec3(sampleVol(p + vec3(g.x, 0, 0)), sampleVol(p + vec3(0, g.y, 0)), sampleVol(p + vec3(0, 0, g.z))) - v;
-              float shade = length(grad) > 1e-4 ? 0.45 + 0.55 * abs(dot(normalize(grad), light)) : 0.8;
+              #ifndef REAL_LIGHT
+                float shade = length(grad) > 1e-4 ? 0.45 + 0.55 * abs(dot(normalize(grad), light)) : 0.8;
+              #endif
               #ifdef GLOBE
                 float alpha = 1.0 - exp(-a * density * 12.0 * stepLen);
               #else
                 float alpha = 1.0 - exp(-a * density * 12.0 * dt);
               #endif
-              col *= shade;
+              #ifdef REAL_LIGHT
+                #ifdef GLOBE
+                  // The sun as seen from the sample: up is away from the centre of the Earth, east across the axis
+                  vec3 upL = gBoxMin + pb * gBoxSize;
+                  upL = normalize(vec3(upL.xy, upL.z + gR));
+                  vec3 eastL = normalize(cross(vec3(gFx.z, gFy.z, gUp.z), upL));
+                  float sunUp = dot(sunScene, upL);
+                  col = cloudLight(col, grad, vec3(dot(sunScene, eastL), dot(sunScene, cross(upL, eastL)), sunUp), sunUp, lightKm.x + p.z * lightKm.y);
+                #else
+                  col = cloudLight(col, grad, sunScene, sunScene.z, lightKm.x + p.z * lightKm.y);
+                #endif
+              #else
+                col *= shade;
+              #endif
               #ifdef USE_FOG
                 // Depth haze per sample, at that sample's own view depth.
                 #ifdef GLOBE
-                  float depth = -(localToView * vec4(pb - 0.5, 1.0)).z;
+                  float depth = hazeDistance(pb - 0.5);
                 #else
-                  float depth = -(localToView * vec4(p - 0.5, 1.0)).z;
+                  float depth = hazeDistance(p - 0.5);
                 #endif
-                col = mix(col, pow(fogColor, vec3(1.0 / 2.2)), smoothstep(fogNear, fogFar, depth));
+                float hazed = fogFade > 0.5 ? 1.0 - exp(-fogDensity * depth) : smoothstep(fogNear, fogFar, depth);
+                col = mix(col, pow(fogColor, vec3(1.0 / 2.2)), hazed);
               #endif
               acc.rgb += (1.0 - acc.a) * alpha * col;
               acc.a += (1.0 - acc.a) * alpha;
@@ -565,9 +723,23 @@ export function updateVolumeCamera(mesh, camera) {
   const c = mesh.worldToLocal(tmp.copy(camera.position));
   mesh.material.uniforms.cameraLocal.value.copy(c);
   const inside = Math.abs(c.x) < 0.5 && Math.abs(c.y) < 0.5 && Math.abs(c.z) < 0.5;
+  u.inside.value = inside ? 1 : 0;
+  u.projZ.value.set(camera.projectionMatrix.elements[10], camera.projectionMatrix.elements[14]);
   const side = inside ? THREE.BackSide : THREE.FrontSide;
   if (mesh.material.side !== side) {
     mesh.material.side = side;
     mesh.material.needsUpdate = true;
   }
+}
+
+// The wind for the in-between frames (see the vel uniforms): a small texture of two values per point
+export function createWindTexture({ data, nx, ny, depth }) {
+  const tex = new THREE.Data3DTexture(data, nx, ny, depth);
+  tex.format = THREE.RGFormat;
+  tex.type = THREE.HalfFloatType;
+  tex.minFilter = tex.magFilter = THREE.LinearFilter;
+  tex.wrapS = tex.wrapT = tex.wrapR = THREE.ClampToEdgeWrapping;
+  tex.unpackAlignment = 1;
+  tex.needsUpdate = true;
+  return tex;
 }

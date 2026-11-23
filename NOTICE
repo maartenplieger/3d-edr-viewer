@@ -16,4 +16,9 @@ edition (Hoffleit & Warren 1991, public domain), via https://github.com/brettonw
 
 The vector borders and the vector base map (land, coastlines, country borders) are drawn from world-atlas
 (https://github.com/topojson/world-atlas, ISC License, Copyright 2013-2019 Michael Bostock), made from
-Natural Earth data (https://www.naturalearthdata.com, public domain), loaded at run time.
+Natural Earth data (https://www.naturalearthdata.com, public domain): public/data/countries-50m.json is
+countries-50m.json of world-atlas 2.0.2, unchanged.
+
+The low-poly KNMI buildings in src/knmibuildings.js are made from the 3D BAG (https://3dbag.nl, LoD 2.2,
+CC BY 4.0, 3D geoinformation research group, TU Delft), located with OpenStreetMap
+(https://www.openstreetmap.org/copyright, ODbL). Both are in the repository; nothing is fetched at run time.

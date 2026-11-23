@@ -100,12 +100,12 @@ export function drawVectorMap({ land, borders, width, height, project, period })
   return canvas;
 }
 
-// project() and period for an area in grid coordinates ([x0, y0, x1, y1]: lon/lat, or rotated lon/lat with
-// proj) drawn into a width × height canvas
+// project() and period for an area in grid coordinates ([x0, y0, x1, y1]: lon/lat, or those of the native grid
+// with proj) drawn into a width × height canvas. A grid in lengths (polar stereographic) has no period.
 export function gridProjection(bbox, proj, width, height) {
   const [x0, y0, x1, y1] = bbox, sx = width / (x1 - x0), sy = height / (y1 - y0);
   return {
-    period: 360 * sx,
+    period: proj?.degrees === false ? 0 : 360 * sx,
     project: (lon, lat) => {
       const [gx, gy] = proj ? proj.toRot(lon, lat) : [lon, lat];
       return [(gx - x0) * sx, (y1 - gy) * sy];

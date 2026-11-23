@@ -63,6 +63,9 @@ summary {
 label.stack { display: flex; flex-direction: column; gap: 3px; margin-bottom: 8px; color: var(--muted); font-size: 12px; }
 label.check { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
 label.check select.inline { width: auto; padding: 2px 4px; }
+/* The Appearance switches: two aligned columns, the long ones over both */
+.checks { display: grid; grid-template-columns: 1fr 1fr; gap: 7px 12px; margin-bottom: 10px; align-items: center; }
+.checks .wide { grid-column: 1 / -1; }
 label.slider { display: grid; grid-template-columns: 88px 1fr 44px; align-items: center; gap: 6px; margin: 6px 0; color: var(--muted); }
 output { color: var(--text); font-variant-numeric: tabular-nums; text-align: right; font-size: 12px; }
 
@@ -126,6 +129,7 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); }
 .presets { display: flex; flex-direction: column; gap: 6px; }
 .presets button { text-align: left; }
 .presets button small { display: block; color: var(--muted); font-size: 11px; margin-top: 2px; }
+.more-presets { margin-top: 4px; }
 .status { min-height: 18px; color: var(--muted); font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; }
 .status.error { color: var(--danger); }
 .request { display: block; font: 10px ui-monospace, monospace; color: var(--muted); word-break: break-all; margin-top: 4px; }
@@ -138,6 +142,15 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); }
   margin-bottom: 6px;
 }
 .iso-row .tri { grid-column: 2 / -1; color: var(--muted); font-size: 11px; margin-top: -4px; }
+/* An extra layer: its parameter and how it is drawn, then its value, colours and density */
+.layer-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 10px; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
+.layer-row .l-line { grid-column: 1 / -1; display: flex; gap: 6px; align-items: center; }
+.layer-row .l-value { width: 70px; }
+.layer-row .l-cmap { width: auto; flex: 1; }
+.layer-row .l-color { width: 34px; padding: 0; }
+.layer-row .l-density { flex: 1; min-width: 40px; }
+.layer-row .l-info { grid-column: 1 / -1; color: var(--muted); font-size: 11px; margin-top: -2px; }
+#addLayer { margin-bottom: 4px; }
 
 .slice { display: grid; grid-template-columns: 100px 1fr 72px; gap: 6px; align-items: center; margin-bottom: 4px; }
 
@@ -192,10 +205,10 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); }
 .vc-threshold input[type=range], .vc-density input[type=range] { width: 110px; }
 #vcDensityOut { min-width: 4ch; font-size: 11px; color: var(--text); text-align: left; }
 .vc-threshold input[type=number] { width: 60px; }
-.vc-vscale input[type=range] { width: 90px; }
+.vc-cloud input[type=range] { width: 90px; }
+#vcCloudRhOut { min-width: 4ch; font-size: 11px; color: var(--text); text-align: left; }
 .vc-check { color: var(--text) !important; font-size: 12px !important; }
 .vc-unit { color: var(--muted); font-size: 11px; min-width: 2ch; }
-#vcVscaleOut { min-width: 4ch; text-align: left; }
 
 /* Animation controls on the time line at the bottom: tape deck (▶/⏸ ⏹, fixed widths so nothing moves), frame
    time, loop length, times ahead and the frame counter */
@@ -222,6 +235,15 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); }
   transition: opacity 0.4s;
 }
 .flight-info.visible { opacity: 1; }
+/* The minimap while walking or flying: bottom left, above the key help */
+.minimap {
+  position: absolute;
+  left: 12px;
+  bottom: 112px; /* above the time line, which reaches under it in a narrow view */
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  pointer-events: none;
+}
 .flight-info b { color: var(--text); }
 @media (max-width: 1100px) { .flight-info { bottom: 90px; } } /* the HUD moves to the bottom right there */
 

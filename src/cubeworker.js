@@ -5,7 +5,8 @@
 // { type: 'abort', id }. Messages out: { id, type: 'url' | 'progress' | 'done' | 'error' }; the grid's arrays are
 // transferred, not copied.
 import { loadCube } from './edr.js';
-import { openFrames, getFrame, putFrame } from './framestore.js';
+import { openFrames, getFrame, putFrame, storeLimit } from './framestore.js';
+import { addDerived } from './clouds.js';
 
 const jobs = new Map(); // id → AbortController
 
@@ -27,7 +28,7 @@ self.addEventListener('message', async ({ data: m }) => {
       if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
       if (stored) {
         stored.fromStore = true;
-        send(m.id, stored);
+        send(m.id, addDerived(stored, m.opts.derive)); // stored without it by an older version
         return;
       }
     }
@@ -43,7 +44,7 @@ self.addEventListener('message', async ({ data: m }) => {
         const db = await openFrames();
         const bytes = Object.values(grid.data).reduce((sum, a) => sum + a.byteLength, 0);
         // Copied into the store before the arrays are transferred below
-        putFrame(db, m.key, grid, bytes, m.store.limit).catch((e) => console.warn('Could not store the cube locally', e));
+        putFrame(db, m.key, grid, bytes, await storeLimit(m.store.limit)).catch((e) => console.warn('Could not store the cube locally', e));
       } catch (e) {
         console.warn('Local store not available', e);
       }

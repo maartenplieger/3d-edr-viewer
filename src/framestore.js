@@ -47,6 +47,18 @@ export function putFrame(db, key, grid, bytes, limit) {
   return finished(tx).then(() => evictFrames(limit));
 }
 
+// The limit to keep to: the chosen one (bytes), or less when the browser allows this site less storage (Firefox,
+// for instance, at most 10 GB). Beyond its quota writes fail, and the store would stop taking new times, as
+// entries are only dropped beyond the limit. A fifth of the quota is left for the rest of the site.
+export async function storeLimit(limit) {
+  try {
+    const { quota } = (await navigator.storage?.estimate?.()) ?? {};
+    return quota > 0 ? Math.min(limit, quota * 0.8) : limit;
+  } catch {
+    return limit;
+  }
+}
+
 // Drops the least recently used entries until the store is within limit (bytes); returns the usage
 export async function evictFrames(limit) {
   const db = await openFrames();

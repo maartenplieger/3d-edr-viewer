@@ -42,8 +42,16 @@ export function parseRotatedPoleWkt(wkt) {
 export function makeRotatedPole({ lon0, oLatP, radius = 6367470 }) {
   const t = (90 - oLatP) * D, st = Math.sin(t), ct = Math.cos(t);
   return {
+    kind: 'rotated',
+    name: 'rotated pole',
     lon0, oLatP,
+    params: { kind: 'rotated', lon0, oLatP, radius },
     proj4: `+proj=ob_tran +o_proj=longlat +lon_0=${lon0} +o_lat_p=${oLatP} +o_lon_p=0 +a=${radius} +e=0 +no_defs`,
+    degrees: true, // grid coordinates are degrees, as lon/lat
+    unit: '°',
+    label: `rotated pole (lon_0 ${lon0}, o_lat_p ${oLatP})`,
+    // km per degree of rotated lon and lat at (x, y)
+    kmPerUnit: (x, y) => [111.32 * Math.cos(y * D), 110.57],
     // rotated (x, y) in degrees → [lon, lat]
     toGeo(x, y) {
       const sx = Math.sin(x * D), cx = Math.cos(x * D), sy = Math.sin(y * D), cy = Math.cos(y * D);
@@ -59,36 +67,4 @@ export function makeRotatedPole({ lon0, oLatP, radius = 6367470 }) {
       return [x / D, y / D];
     },
   };
-}
-
-// The bbox [minx, miny, maxx, maxy] that covers bbox [x0, y0, x1, y1] after transform(x, y). The edges are sampled,
-// because they are curved in the other coordinates (fine as long as no pole is inside the bbox).
-function transformBBox(transform, [w, s, e, n], steps = 32) {
-  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  for (let i = 0; i <= steps; i++) {
-    const f = i / steps, a = w + (e - w) * f, b = s + (n - s) * f;
-    for (const [u, v] of [[a, s], [a, n], [w, b], [e, b]]) {
-      const [x, y] = transform(u, v);
-      x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y);
-    }
-  }
-  const r = (v) => +v.toFixed(4);
-  return [r(x0), r(y0), r(x1), r(y1)];
-}
-
-// Rotated bbox that covers a lon/lat bbox [W, S, E, N], for cube requests with the native crs.
-export const bboxToRot = (proj, bbox) => transformBBox(proj.toRot, bbox);
-// Lon/lat bbox [W, S, E, N] that covers a rotated bbox.
-export const bboxToGeo = (proj, bbox) => transformBBox(proj.toGeo, bbox);
-
-// The rotated pole CRS that a collection offers for cube requests, as { crs, proj, bbox, size, cellsize } or null.
-// bbox (outer cell edges), size (cells in x and y) and cellsize are the native grid, when the server gives them
-// (adaguc-server does in crs_details); they let a client ask for fewer cells with resolution-x/-y.
-export function nativeCubeCrs(collection) {
-  const details = collection?.data_queries?.cube?.link?.variables?.crs_details || [];
-  for (const d of details) {
-    const proj = parseRotatedPoleWkt(d.wkt);
-    if (proj) return { crs: d.crs, proj, bbox: d.bbox, size: d.size, cellsize: d.cellsize };
-  }
-  return null;
 }

@@ -1,4 +1,5 @@
 // Minimal OGC API - EDR / CoverageJSON client.
+import { addDerived } from './clouds.js';
 
 // Reads the body in chunks so onBytes(loaded, total) can report download progress.
 async function readJSON(r, onBytes) {
@@ -178,6 +179,7 @@ export const MAX_POINTS_PER_LEVEL = 100000; // 'auto' horizontal step keeps leve
  * all values of the collection. A chunk of consecutive values is requested as a range (z=a/b), otherwise as a
  * list (z=a,b,c). Without `levels`: every `levelStep`-th integer level from levelFrom to levelTo.
  * angleParams: parameters that are directions in degrees; these are averaged as unit vectors.
+ * derive: fields computed from the loaded ones (see clouds.js addDerived).
  */
 const DEG = Math.PI / 180;
 
@@ -336,5 +338,5 @@ export async function loadCube(o, { signal, onProgress, onUrl } = {}) {
   grid.requests = chunks.length;
   grid.valuesRead = valuesRead;
   grid.valuesMissing = valuesMissing;
-  return grid;
+  return addDerived(grid, o.derive); // fields computed from the loaded ones, e.g. relative humidity
 }
