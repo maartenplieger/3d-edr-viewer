@@ -16,35 +16,35 @@
     </header>
 
     <details open>
-      <summary>Presets</summary>
+      <summary title="Complete views in one click: the data, how it is drawn and where you look from. The first one is the start view.">Presets</summary>
       <div id="presetList" class="presets"></div>
     </details>
 
     <details open>
-      <summary>Data</summary>
+      <summary title="What is loaded: the collection, model run and time, the parameter, the area and the levels, and how it is asked from the server.">Data</summary>
       <div class="collection-url">
         <label for="collectionUrl">EDR endpoint or collection URL</label>
         <textarea id="collectionUrl" rows="2" spellcheck="false" placeholder="https://…/edr  or  https://…/edr/collections/{id}"
           title="An endpoint lists its collections with levels; a collection URL opens that collection. Press Enter or Open."></textarea>
-        <button id="openCollection" class="primary">Open</button>
+        <button id="openCollection" title="Opens the endpoint or collection above: lists its collections, model runs, times and parameters. It loads no data yet; Load does." class="primary">Open</button>
         <label id="collectionListWrap" class="stack collection-list" hidden>
           <span>Collection <span id="collectionListCount" class="muted"></span></span>
           <select id="collectionList" title="Collections of this endpoint with at least two levels"></select>
         </label>
       </div>
       <div class="row">
-        <label class="stack grow">Instance <select id="instance"></select></label>
-        <label class="stack grow">Time <select id="datetime"></select></label>
+        <label class="stack grow" title="The model run (EDR instance), named by its start time. The newest one is chosen when a collection is opened.">Instance <select id="instance"></select></label>
+        <label class="stack grow" title="The time shown. Choose another and press Load (or step through the times in the view) to show it; a time loaded before comes from memory.">Time <select id="datetime"></select></label>
       </div>
-      <label class="stack">Parameter <select id="parameter"></select></label>
+      <label class="stack" title="What is shown: a parameter of the collection, or a derived one when the collection has what it takes (the wind with streamlines, clouds from temperature and dew point).">Parameter <select id="parameter"></select></label>
       <label class="stack" title="Grid of the returned data: resampled to lon/lat, or the model's own grid when the collection offers it (crs=native)">Grid
         <select id="gridCrs"></select>
       </label>
       <div class="grid4">
-        <label class="stack">West <input id="bboxW" type="number" step="0.1"></label>
-        <label class="stack">South <input id="bboxS" type="number" step="0.1"></label>
-        <label class="stack">East <input id="bboxE" type="number" step="0.1"></label>
-        <label class="stack">North <input id="bboxN" type="number" step="0.1"></label>
+        <label class="stack" title="The west side of the area to load, in degrees longitude.">West <input id="bboxW" type="number" step="0.1"></label>
+        <label class="stack" title="The south side of the area to load, in degrees latitude.">South <input id="bboxS" type="number" step="0.1"></label>
+        <label class="stack" title="The east side of the area to load, in degrees longitude.">East <input id="bboxE" type="number" step="0.1"></label>
+        <label class="stack" title="The north side of the area to load, in degrees latitude.">North <input id="bboxN" type="number" step="0.1"></label>
       </div>
       <div class="row">
         <button id="defaultDomain" class="grow" title="Set the bbox back to the default Netherlands area and load it">Netherlands</button>
@@ -81,20 +81,21 @@
         <input id="serverResolution" type="text" placeholder="the server's own grid, e.g. 300x300" spellcheck="false">
       </label>
       <div class="row">
-        <label class="stack grow">Level from <input id="levelFrom" type="number" min="1" value="1"></label>
-        <label class="stack grow">Level to <input id="levelTo" type="number" min="1" value="90"></label>
+        <label class="stack grow" title="The first level to load, as the collection counts them: model levels (1 is the top), pressures in hPa, or heights.">Level from <input id="levelFrom" type="number" min="1" value="1"></label>
+        <label class="stack grow" title="The last level to load, as the collection counts them: model levels (the highest number is the lowest level), pressures in hPa, or heights.">Level to <input id="levelTo" type="number" min="1" value="90"></label>
       </div>
-      <label class="stack">Vertical coordinate
+      <label class="stack" title="Where model levels are drawn (pressure levels and heights are always at their height).&#10;&#10;Height per level: every model level at one height above the surface, as it is in one column of the model (at the centre of the area, asked once: a few kB): from its pressure, temperature and dew point there, so from the model's own air; from the pressure and the standard atmosphere (ISA) when the collection has no temperature. Loads no extra data with the times, and the scene keeps its shape, so an animation blends its in-between frames on the graphics card. The heights do not follow the terrain or the weather: over mountains the levels are higher than drawn.&#10;&#10;Pressure altitude: every grid point at the ISA height of its own pressure, so the levels follow the terrain and the weather. Loads air_pressure_ml with every time (a fifth more data with the clouds, twice as much with one parameter), and the scene changes shape with every time, so an animation cannot blend its in-between frames on the graphics card.&#10;&#10;Model level index: the levels evenly spaced by their number, not at their height. Loads no extra data. Most levels are near the ground, so the lowest air is stretched most: a cloud at 1 km is drawn as high as one at 15 km. The map lies a little below the lowest level.">Vertical coordinate
         <select id="vmode">
-          <option value="level">Model level index (stretches boundary layer)</option>
-          <option value="pressure">Pressure altitude (ISA, loads air_pressure_ml)</option>
+          <option value="heights" selected title="Height per level: every model level at one height above the surface, as it is in one column of the model (at the centre of the area, asked once: a few kB): from its pressure, temperature and dew point there, so from the model's own air; from the pressure and the standard atmosphere (ISA) when the collection has no temperature. Loads no extra data with the times, and the scene keeps its shape, so an animation blends its in-between frames on the graphics card. The heights do not follow the terrain or the weather: over mountains the levels are higher than drawn.">Height per level (from one column of the model)</option>
+          <option value="pressure" title="Pressure altitude: every grid point at the ISA height of its own pressure, so the levels follow the terrain and the weather. Loads air_pressure_ml with every time (a fifth more data with the clouds, twice as much with one parameter), and the scene changes shape with every time, so an animation cannot blend its in-between frames on the graphics card.">Pressure altitude (ISA, loads air_pressure_ml)</option>
+          <option value="level" title="Model level index: the levels evenly spaced by their number, not at their height. Loads no extra data. Most levels are near the ground, so the lowest air is stretched most: a cloud at 1 km is drawn as high as one at 15 km. The map lies a little below the lowest level.">Model level index (stretches boundary layer)</option>
         </select>
       </label>
       <div class="row">
         <label class="stack grow" title="The most levels in one request; the levels are spread evenly over the requests. 1 = one request per level; ≥ number of levels = everything in one request">Levels/req.
           <input id="levelsPerRequest" type="number" min="1" max="200" value="5">
         </label>
-        <label class="stack grow">Parallel
+        <label class="stack grow" title="How many requests are sent to the server at the same time. Fastest with as many as the server handles at once (an adaguc-server: 4 by default); more only wait.">Parallel
           <input id="concurrency" type="number" min="1" max="16" value="6">
         </label>
       </div>
@@ -114,25 +115,25 @@
       </div>
       <label class="check bg-load" title="When not animating, load the other times of the run one at a time (forward from the shown time), so they are there when you step, scrub or animate. Waits while animating, scrubbing or loading, and while the tab is hidden; each time at most once per session."><input id="bgLoad" type="checkbox"> Load the other times in the background</label>
       <div class="row">
-        <button id="load" class="primary grow">Load</button>
-        <button id="cancel" disabled>Cancel</button>
+        <button id="load" title="Loads the data for these settings and shows it: from memory or the local cache when it is there, otherwise from the server." class="primary grow">Load</button>
+        <button id="cancel" title="Stops the load that is running, and an animation&#x27;s loading." disabled>Cancel</button>
       </div>
       <progress id="progress" max="1" value="0"></progress>
       <div id="status" class="status"></div>
       <a id="requestUrl" class="request" target="_blank" rel="noopener"></a>
 
       <details class="subsection">
-        <summary>Paste a cube URL</summary>
+        <summary title="Fills in the data settings from an EDR cube request and loads it.">Paste a cube URL</summary>
         <label class="stack">Takes collection, instance, time, bbox, levels and crs from an EDR cube URL
-          <textarea id="url" rows="4" spellcheck="false"></textarea>
+          <textarea id="url" title="An EDR cube request, e.g. …/collections/{id}/instances/{id}/cube?bbox=…&amp;z=…&amp;datetime=…&amp;parameter-name=…" rows="4" spellcheck="false"></textarea>
         </label>
-        <button id="applyUrl">Apply URL &amp; load</button>
+        <button id="applyUrl" title="Takes the collection, run, time, area, levels and grid from the URL above and loads that data.">Apply URL &amp; load</button>
       </details>
     </details>
 
     <details open>
-      <summary>Isosurface / volume</summary>
-      <label class="stack">Render threshold as
+      <summary title="How the values are drawn: as surfaces of one value, as a volume you look into, or both.">Isosurface / volume</summary>
+      <label class="stack" title="How the threshold values are drawn. Isosurface: a surface where the parameter has that value. Volume: the air itself, coloured where the values are (see Volume style). Isosurface + volume: the surfaces inside the volume.">Render threshold as
         <select id="renderMode">
           <option value="iso">Isosurface</option>
           <option value="volume" selected>Volume</option>
@@ -141,18 +142,18 @@
       </label>
       <div id="isoList"></div>
       <div class="row">
-        <button id="addIso">+ Add isosurface</button>
+        <button id="addIso" title="Adds another threshold value with its own colour: an isosurface of it, and a band of the volume. The first one is the threshold of the view bar.">+ Add isosurface</button>
       </div>
-      <label class="slider">Surface opacity <input id="isoOpacity" type="range" min="0.1" max="1" step="0.05" value="0.85"><output></output></label>
+      <label class="slider" title="How opaque the isosurfaces are: lower shows what is behind and inside them.">Surface opacity <input id="isoOpacity" type="range" min="0.1" max="1" step="0.05" value="0.85"><output></output></label>
       <div id="volumeOpts" hidden>
-        <label class="stack">Volume style
+        <label class="stack" title="What of the volume is filled. Soft band: only values near each threshold, fading out over Width. Fill above (or below) first value: everything above (below) the first threshold, e.g. wind above 50 kt or cloud above 80%.">Volume style
           <select id="volStyle">
             <option value="2">Soft band around each value</option>
             <option value="0">Fill above first value</option>
             <option value="1" selected>Fill below first value</option>
           </select>
         </label>
-        <label class="stack">Volume colour
+        <label class="stack" title="The colours of the volume. Stretched to filled range: the whole colour map over the values that are filled, for the most contrast. Colour-bar range: the colours of the colour bar, the same for every time. Isosurface colours: each band in the colour of its threshold.">Volume colour
           <select id="volColor">
             <option value="fit" selected>Colour map, stretched to filled range</option>
             <option value="cmap">Colour map, colour-bar range</option>
@@ -163,61 +164,61 @@
           <canvas id="volColorbar" width="300" height="10"></canvas>
           <div class="row cbar-labels"><span id="volCbarMin"></span><span id="volCbarUnit"></span><span id="volCbarMax"></span></div>
         </div>
-        <label class="slider">Width <input id="volWidth" type="range" min="0.1" max="10" step="0.1" value="1.5"><output></output></label>
-        <label class="slider">Density <input id="volDensity" type="range" min="-1.3" max="1.3" step="0.01" value="0"><output></output></label>
-        <label class="slider">Quality <input id="volSteps" type="range" min="64" max="768" step="4" value="320"><output></output></label>
+        <label class="slider" title="Soft band: how far from a threshold values still show, in the parameter&#x27;s unit.">Width <input id="volWidth" type="range" min="0.1" max="10" step="0.1" value="1.5"><output></output></label>
+        <label class="slider" title="How thick the volume is: how soon it hides what is behind it (from 0.05× to 20×).">Density <input id="volDensity" type="range" min="-1.3" max="1.3" step="0.01" value="0"><output></output></label>
+        <label class="slider" title="The most samples along a line of sight through the volume. More shows thin layers and fine detail better, and takes longer per frame.">Quality <input id="volSteps" type="range" min="64" max="768" step="4" value="320"><output></output></label>
       </div>
     </details>
 
     <details open>
-      <summary>Extra layers</summary>
+      <summary title="Other parameters of the collection in the same view, each with its own look.">Extra layers</summary>
       <div id="layerList"></div>
       <button id="addLayer" title="Draw another parameter of the collection in the same view, as a volume with its own colour map or as an isosurface: e.g. the wind speed (the jet stream) above the clouds. A parameter that is not loaded yet is loaded with the others.">+ Add layer</button>
     </details>
 
     <details open>
-      <summary>Slices</summary>
+      <summary title="Flat cuts through the data, coloured by value.">Slices</summary>
       <div class="slice">
-        <label class="check"><input id="sliceZOn" type="checkbox"> Horizontal</label>
-        <input id="sliceZ" type="range" min="0" max="0" step="1"><output id="sliceZOut"></output>
+        <label class="check" title="A flat cut through the data along one level, coloured by value."><input id="sliceZOn" type="checkbox"> Horizontal</label>
+        <input id="sliceZ" title="Which level the horizontal slice is at: from the lowest (left) to the highest." type="range" min="0" max="0" step="1"><output id="sliceZOut"></output>
       </div>
       <div class="slice">
-        <label class="check"><input id="sliceXOn" type="checkbox"> Along lon</label>
-        <input id="sliceX" type="range" min="0" max="0" step="1"><output id="sliceXOut"></output>
+        <label class="check" title="A vertical cut through the data from south to north, coloured by value, at one place between its west and east side."><input id="sliceXOn" type="checkbox"> Along lon</label>
+        <input id="sliceX" title="Where the south–north slice stands, from the west side of the data (left) to the east side." type="range" min="0" max="0" step="1"><output id="sliceXOut"></output>
       </div>
       <div class="slice">
-        <label class="check"><input id="sliceYOn" type="checkbox"> Along lat</label>
-        <input id="sliceY" type="range" min="0" max="0" step="1"><output id="sliceYOut"></output>
+        <label class="check" title="A vertical cut through the data from west to east, coloured by value, at one place between its south and north side."><input id="sliceYOn" type="checkbox"> Along lat</label>
+        <input id="sliceY" title="Where the west–east slice stands, from the south side of the data (left) to the north side." type="range" min="0" max="0" step="1"><output id="sliceYOut"></output>
       </div>
-      <label class="slider">Opacity <input id="sliceOpacity" type="range" min="0.1" max="1" step="0.05" value="0.9"><output></output></label>
+      <label class="slider" title="How opaque the slices are.">Opacity <input id="sliceOpacity" type="range" min="0.1" max="1" step="0.05" value="0.9"><output></output></label>
       <div class="row">
-        <label class="check"><input id="contoursOn" type="checkbox" checked> Contour lines every</label>
-        <input id="contourInterval" type="number" min="0.1" step="0.5" value="2" class="narrow">
+        <label class="check" title="Lines of equal value on the slices, at the step beside it."><input id="contoursOn" type="checkbox" checked> Contour lines every</label>
+        <input id="contourInterval" title="The step in value between two contour lines, in the parameter&#x27;s unit." type="number" min="0.1" step="0.5" value="2" class="narrow">
       </div>
-      <label class="check"><input id="isoLinesOn" type="checkbox" checked> Mark isosurface values on slices</label>
+      <label class="check" title="A line on the slices where the value is that of an isosurface, in its colour."><input id="isoLinesOn" type="checkbox" checked> Mark isosurface values on slices</label>
     </details>
 
     <details open>
-      <summary>Appearance</summary>
-      <label class="stack">Colour map <select id="colormap"></select></label>
+      <summary title="Colours, the map, the vertical scale and what else is drawn in the view.">Appearance</summary>
+      <label class="stack" title="The colours for the values: of the slices, of the volume (see Volume colour) and of the colour bar.">Colour map <select id="colormap"></select></label>
       <canvas id="colorbar" width="300" height="14"></canvas>
       <div class="row cbar-labels"><span id="cbarMin"></span><span id="cbarUnit"></span><span id="cbarMax"></span></div>
       <div class="row">
-        <label class="check"><input id="autoRange" type="checkbox" checked> Auto range</label>
-        <input id="rangeMin" type="number" step="0.5" class="narrow" disabled>
-        <input id="rangeMax" type="number" step="0.5" class="narrow" disabled>
+        <label class="check" title="The colour bar runs from the lowest to the highest value of the shown time. Off: between the two values beside it, the same for every time."><input id="autoRange" type="checkbox" checked> Auto range</label>
+        <input id="rangeMin" title="The lowest value of the colour bar, when Auto range is off." type="number" step="0.5" class="narrow" disabled>
+        <input id="rangeMax" title="The highest value of the colour bar, when Auto range is off." type="number" step="0.5" class="narrow" disabled>
       </div>
-      <label class="stack">Base map (KNMI baselayers WMS)
+      <label class="stack" title="The map under the data: land and sea drawn from vectors (sharp at any zoom), plain ground without a map, or a layer of the KNMI base map service.">Base map (KNMI baselayers WMS)
         <select id="baseLayer">
           <option value="vector:naturalearth" selected>Land and sea (vector, Natural Earth)</option>
           <option value="plain:ground">Plain ground (no map)</option>
           <option value="knmi_animated_gif_background_europe_elevation_1km_combined">Europe elevation 1km combined</option>
         </select>
       </label>
-      <label class="slider">Map brightness <input id="mapBrightness" type="range" min="0.2" max="1" step="0.05" value="0.75"><output></output></label>
-      <label class="stack">Vertical scale <select id="vscale" title="How much heights are stretched"><option value="1">×1</option><option value="2" selected>×2</option><option value="3">×3</option><option value="4">×4</option><option value="5">×5</option><option value="6">×6</option><option value="7">×7</option><option value="8">×8</option><option value="9">×9</option><option value="10">×10</option><option value="15">×15</option><option value="20">×20</option></select></label>
+      <label class="slider" title="How bright the map under the data is: darker lets the data stand out.">Map brightness <input id="mapBrightness" type="range" min="0.2" max="1" step="0.05" value="0.75"><output></output></label>
+      <label class="stack">Vertical scale <select id="vscale" title="How much the heights of the data are stretched against the map. ×1: everything in true scale. The height of the KNMI is stretched with the data; you (on foot) never are."><option value="1">×1 (true scale)</option><option value="2">×2</option><option value="3">×3</option><option value="4">×4</option><option value="5">×5</option><option value="6">×6</option><option value="7">×7</option><option value="8">×8</option><option value="9">×9</option><option value="10" selected>×10</option><option value="15">×15</option><option value="20">×20</option><option value="25">×25</option><option value="30">×30</option><option value="40">×40</option><option value="50">×50</option><option value="75">×75</option><option value="100">×100</option></select></label>
       <label id="vcWalkSpeedWrap" class="stack">Walking pace
-        <select id="vcWalkSpeed" title="Walking speed (used while Walk is on), as it feels (Shift: three times as fast). You are stretched like every height in the scene (5× per km, times the vertical scale), so you cover that much more of the map: at vertical ×2, 10× as much.">
+        <select id="vcWalkSpeed" title="Walking speed over the map (used while Walk is on; Shift: three times as fast). In true scale: at 5 km/h you cover 5 km of the map in an hour.">
           <option value="540000">150 km/s</option>
           <option value="5">walk 5 km/h</option>
           <option value="15">run 15 km/h</option>
@@ -231,7 +232,7 @@
         </select>
       </label>
       <label id="vcWalkHeightWrap" class="stack">Eye height while walking
-        <select id="vcWalkHeight" title="Your eyes above the ground while Walk is on, as for a person (stretched like every height in the scene)">
+        <select id="vcWalkHeight" title="Your eyes above the ground while Walk is on, in true scale. While walking, holding Space raises them and holding Shift (standing still) lowers them, from 1.7 m up to 20 km: the height they are at then is listed here too.">
           <option value="1.7">1.7 m (a person)</option>
           <option value="5" selected>5 m</option>
           <option value="20">20 m</option>
@@ -241,20 +242,19 @@
         </select>
       </label>
       <div class="checks">
-        <label class="check"><input id="bordersOn" type="checkbox"> Vector borders</label>
-        <label class="check"><input id="boxOn" type="checkbox" checked> Box</label>
-        <label class="check" title="Draw the grid cells in use: cell edges on the ground, columns and levels on two walls"><input id="gridOn" type="checkbox"> Grid cells</label>
-        <label class="check"><input id="labelsOn" type="checkbox" checked> Labels</label>
+        <label class="check" title="Coastlines and country borders as lines over the map."><input id="bordersOn" type="checkbox"> Vector borders</label>
+        <label class="check" title="The outline of the loaded data."><input id="boxOn" type="checkbox" checked> Box</label>
+        <label class="check" title="The longitudes, latitudes and levels (or heights) along the box."><input id="labelsOn" type="checkbox" checked> Labels</label>
         <label class="check" title="Wrap the scene around the Earth: the data at its real place and curvature on a globe"><input id="globeOn" type="checkbox"> Globe</label>
         <label class="check" title="With the sun: everything in the light there really is at the shown time, as from where you are. The sky gets its twilight colours (orange towards the low sun, deep blue overhead), the derived clouds the light of the sun and the sky at their height (still lit from below after sunset, red, and dark at night), the ground and the haze get dark with the evening, and the stars come out when it is dark enough. Other data keeps its colours. Switches the sun and the sky on."><input id="realLightOn" type="checkbox"> Realistic light</label>
-        <label class="check" title="Draws the volume (the clouds, a jet stream) with fewer pixels when frames take long, as many as keep the view at 30 frames a second or more, and scales it up: the map, the lines, the labels and the sky stay sharp. When the view stands still it is drawn once more with all pixels. The frame rate counter shows the scale."><input id="smoothOn" type="checkbox"> Smooth (30 fps)</label>
         <label class="check" title="A small map in the view: the data area, the coastlines and borders, the KNMI, FMI, MET Norway and the ECMWF sites, where you are and which way you look, and how far you can see (the visibility, when one is set). With it a compass at the top of the view: north, east, south and west as you look around, against true north, and beside it the date and time shown (UTC) as a digital clock. Switched on when you start walking or flying with the keys."><input id="minimapOn" type="checkbox"> Minimap and HUD</label>
-        <label class="check" title="The KNMI in De Bilt (the Netherlands) as a reference for size: the tower with its white radar dome and the buildings around it, low poly, with their name. Stretched like every height in the scene."><input id="knmiOn" type="checkbox" checked> KNMI De Bilt</label>
-        <label class="check" title="Faint lines on the ground while walking, for a sense of distance: every 100 m, 1 km, 10 km and 100 km over the map"><input id="groundGridOn" type="checkbox" checked> Ground grid</label>
+        <label class="check" title="The KNMI in De Bilt (the Netherlands) as a reference for size: the tower with its white radar dome and the buildings around it, low poly, with their name. At its true size on the map; the vertical scale stretches its height as it does the heights of the data, so at ×1 it has its true shape."><input id="knmiOn" type="checkbox" checked> KNMI De Bilt</label>
+        <label class="check" title="Thin blue lines on the ground while walking, for a sense of distance: every 100 m, 1 km, 10 km and 100 km over the map. Not the grid of the data: Grid cells of the data draws that, in grey."><input id="groundGridOn" type="checkbox" checked> Ground grid</label>
         <label class="check" title="Names of the brightest stars (with the sky)"><input id="starNamesOn" type="checkbox"> Star names</label>
         <label class="check wide" title="A reference while flying: sky, horizon and the real stars at the shown time, infinitely far away"><input id="skyOn" type="checkbox"> Sky with horizon and stars</label>
         <label class="check wide" title="The sun and the moon (with its phase) where they are at the shown time, seen from the centre of the data: the sun's light, and daylight in the sky"><input id="sunOn" type="checkbox"> Sun and moon at the shown time</label>
         <label class="check wide" title="The base map continued around the data (about 7× the area) with degree lines"><input id="earthOn" type="checkbox"> Earth surface around the data</label>
+        <label class="check wide" title="Draws the grid cells of the data as it is loaded (after averaging, on the native grid when loaded so): the cell edges on the ground, and the columns and levels on two walls of the box"><input id="gridOn" type="checkbox"> Grid cells of the data</label>
         <label class="check wide" title="While animating, also show the data interpolated between two times, e.g. every 10 minutes between hourly times, or continuously: smoother motion, no extra data loaded. When only the volume is shown this is done on the graphics card and costs (almost) nothing.">In between
         <select id="tweenStep" class="inline">
           <option value="0">off</option>
@@ -264,12 +264,55 @@
           <option value="15">every 15 min</option>
           <option value="30">every 30 min</option>
         </select></label>
-        <label class="check" title="Frame rate counter in the bottom right of the view"><input id="fpsOn" type="checkbox" checked> Frame rate</label>
-        <label class="check" title="While the camera moves the view is drawn with fewer pixels, as many as keep it at 30 frames a second or more, and sharp again when it stands still. Helps most when walking under the clouds, where drawing them costs most."><input id="fastMoveOn" type="checkbox"> Faster while moving</label>
-        <label class="check wide"><input id="hazeOn" type="checkbox" checked> Depth haze (fade distant data)</label>
+        <label class="check wide" title="Fades what is further away towards a blue-grey haze, for depth; fitted to the size of the scene. Visibility in the view bar replaces it with the haze of real air, by distance in km."><input id="hazeOn" type="checkbox" checked> Depth haze (fade distant data)</label>
       </div>
-      <label class="slider">Haze amount <input id="hazeAmount" type="range" min="0.05" max="1" step="0.05" value="0.4"><output></output></label>
-      <button id="resetView">Reset view</button>
+      <label class="slider" title="How strong the depth haze is at the far side of the scene.">Haze amount <input id="hazeAmount" type="range" min="0.05" max="1" step="0.05" value="0.4"><output></output></label>
+      <fieldset class="check-group" title="Both keep the view at 30 frames a second or more by drawing fewer pixels when frames take long. Smooth only the volumes, whenever frames are slow; Faster while moving the whole view, only while the camera moves.">
+        <legend>Performance</legend>
+        <div class="checks">
+          <label class="check wide" title="What for: a volume (the clouds, a jet stream) costs time for every pixel, so a large view of it can drop to a few frames a second. This keeps the view at 30 frames a second or more, also while an animation plays with the camera at rest.&#10;&#10;How: only the volumes are drawn with fewer pixels, into a smaller picture of their own that is scaled up and laid over the view. The map, the lines, the labels and the sky stay sharp, and a volume is soft, so it loses little. The scale goes down quickly when frames take long (to 20% at the lowest) and up again slowly; when nothing changes any more the view is drawn once more with all pixels. The frame rate counter shows the scale (volume 45%). Along the edge of something in front of a volume, the volume can be a pixel or two off.&#10;&#10;Remembered in the browser."><input id="smoothOn" type="checkbox"> Smooth (30 fps)</label>
+          <label class="check wide" title="What for: keeps the view quick to respond while you move the camera (walking, flying, orbiting, flying around). Helps most when walking under the clouds, where drawing them costs most.&#10;&#10;How: while the camera moves the whole view, with the map, the lines and the labels, is drawn with fewer pixels: as many as keep it at 30 frames a second or more, down to 30% of the size in each direction. It is sharp again as soon as the camera stands still.&#10;&#10;Coarser than Smooth, which only draws the volumes with fewer pixels, and it does nothing for an animation that plays with the camera at rest."><input id="fastMoveOn" type="checkbox"> Faster while moving</label>
+          <label class="check wide" title="Frame rate counter in the bottom right of the view: the frames drawn per second, the slowest frame, and with Smooth the scale the volumes are drawn at"><input id="fpsOn" type="checkbox" checked> Frame rate</label>
+        </div>
+      </fieldset>
+      <button id="resetView" title="Back to the overview: the camera fitted to the loaded data, orbiting with the mouse. Ends walking and flying.">Reset view</button>
+    </details>
+
+    <details open title="Records what the view shows from now on (flying around, the animation over time, your own flying) as an MP4 movie, frame by frame: every frame is drawn with all its pixels however long that takes, and only once the data it needs is loaded, so the movie is smooth where the view is not. A minute of movie is a minute of the view at its usual speed.">
+      <summary>Movie</summary>
+      <div class="row">
+        <label class="stack grow" title="How long the movie is, at the view&#x27;s usual speed. Pressing the button again while recording stops it sooner and saves what there is.">Length
+          <select id="movieLength">
+            <option value="10">10 s</option>
+            <option value="30">30 s</option>
+            <option value="60" selected>1 minute</option>
+            <option value="120">2 minutes</option>
+            <option value="300">5 minutes</option>
+          </select>
+        </label>
+        <label class="stack grow" title="Frames per second of the movie. 30 is usual; 60 is smoother and takes twice as long to make.">Frames per second
+          <select id="movieFps">
+            <option value="25">25</option>
+            <option value="30" selected>30</option>
+            <option value="60">60</option>
+          </select>
+        </label>
+      </div>
+      <label class="stack" title="The pixels of the movie: those of the view as it is, or the view at another number of pixels high (as wide as the shape of the view makes it). More pixels take longer per frame; the movie is as smooth.">Size
+        <select id="movieSize">
+          <option value="view" selected>As the view</option>
+          <option value="720">720 pixels high</option>
+          <option value="1080">1080 pixels high (Full HD)</option>
+          <option value="1440">1440 pixels high</option>
+          <option value="2160">2160 pixels high (4K)</option>
+        </select>
+      </label>
+      <label class="check" title="Also in the movie, where they are in the view: the clock, the compass, the speed and height, and the minimap (those that are shown: Appearance → Minimap and HUD). The texts and the controls of the page are never in the movie."><input id="movieHud" type="checkbox" checked> With the clock, compass and minimap</label>
+      <div class="row" style="margin-top: 8px">
+        <button id="movieRecord" class="primary grow" title="Starts recording from the view as it is now: start flying around or the animation first. While it records the view moves at the pace the frames are drawn. Press again to stop early and save what there is.">Record movie</button>
+        <button id="movieCancel" disabled title="Stop without saving">Cancel</button>
+      </div>
+      <div id="movieInfo" class="status"></div>
     </details>
   </aside>
 
@@ -310,7 +353,7 @@
           </select>
         </label>
         <label class="vc-vscale"><span>Vertical</span>
-          <select id="vcVscale" title="Vertical scale: how much heights are stretched"><option value="1">×1</option><option value="2" selected>×2</option><option value="3">×3</option><option value="4">×4</option><option value="5">×5</option><option value="6">×6</option><option value="7">×7</option><option value="8">×8</option><option value="9">×9</option><option value="10">×10</option><option value="15">×15</option><option value="20">×20</option></select>
+          <select id="vcVscale" title="Vertical scale: how much the heights of the data are stretched against the map (×1: true scale)"><option value="1">×1 (true scale)</option><option value="2">×2</option><option value="3">×3</option><option value="4">×4</option><option value="5">×5</option><option value="6">×6</option><option value="7">×7</option><option value="8">×8</option><option value="9">×9</option><option value="10" selected>×10</option><option value="15">×15</option><option value="20">×20</option><option value="25">×25</option><option value="30">×30</option><option value="40">×40</option><option value="50">×50</option><option value="75">×75</option><option value="100">×100</option></select>
         </label>
         <label id="vcCloudWrap" class="vc-cloud" title="Critical relative humidity of the derived clouds: no cloud up to this relative humidity, overcast at saturation (Sundqvist). Lower: more and thicker clouds." hidden><span>Cloud RH</span>
           <span class="vc-inline">
@@ -322,7 +365,7 @@
           <input id="vcStream" type="checkbox" checked> Streamlines
         </label>
         <label class="vc-mode"><span>Move</span>
-          <select id="vcMode" title="How you move through the scene. Orbit: drag and zoom with the mouse, around a point ahead. Look around: you stay where you are, dragging turns the view, dragging with the right button moves you over the ground (with Shift up and down) and the wheel moves forward and back. Fly: like a plane with the keys (W/S throttle, arrows pitch and roll, A/D rudder); the mouse goes back to orbiting. Walk: over the ground like a person, gliding down to De Bilt and facing the KNMI (W/S forward and back, A/D step aside, arrows turn and look, drag to look around). View from space: the camera goes to where all of the data is in view and stays there. Fly around (from space): circle slowly around the data from there, with the animation while it plays. Fly around (as plane): fly through the data by itself like a fast plane, banking into its turns; a flight key takes over. Changing it leaves you where you are.">
+          <select id="vcMode" title="How you move through the scene. Orbit: drag and zoom with the mouse, around a point ahead. Look around: you stay where you are, dragging turns the view, dragging with the right button moves you over the ground (with Shift up and down) and the wheel moves forward and back. Fly: like a plane with the keys (W/S throttle, arrows pitch and roll, A/D rudder); the mouse goes back to orbiting. Walk: over the ground like a person, gliding down to De Bilt and facing the KNMI (W/S forward and back, A/D step aside, arrows turn and look, drag to look around). View from space: the camera goes to where all of the data is in view and stays there. Fly around (from space): circle slowly around the data from there, with the animation while it plays. Fly around (as plane): fly through the data by itself like a fast plane, banking into its turns, climbing and descending between about 1 and 10 km; a flight key takes over. Fly around (as space ship): the same course, and twice a lap far up, to 100 km, and back. Changing it leaves you where you are.">
             <option value="orbit" selected>Orbit (mouse)</option>
             <option value="look">Look around (mouse)</option>
             <option value="fly">Fly (keys)</option>
@@ -332,12 +375,14 @@
             <option value="tour-slow">Fly around (from space, slow)</option>
             <option value="tour-plane">Fly around (as plane)</option>
             <option value="tour-plane-slow">Fly around (as plane, slow)</option>
+            <option value="tour-ship" title="Flies the plane's course by itself, and twice a lap far up, to 100 km, and back: the clouds from space and from among them in one flight">Fly around (as space ship)</option>
           </select>
         </label>
         <input id="vcTour" type="checkbox" hidden><input id="vcWalk" type="checkbox" hidden>
         <label id="vcWalkVisibilityWrap" class="vc-walk-speed"><span>Visibility</span>
-          <select id="vcWalkVisibility" title="How far you see over the map, walking, flying or orbiting: everything, the clouds and the sky too, fades into the haze of the air with its distance. Off: the haze as set under Appearance.">
+          <select id="vcWalkVisibility" title="How far you see over the map, walking, flying or orbiting: everything, the clouds and the sky too, fades into the haze of the air with its distance. From the model: the model's own visibility where you are (fog and mist), and a white layer on the ground where it is low. Off: the haze as set under Appearance.">
             <option value="0" selected>off</option>
+            <option value="model" title="Fog and mist as the model has them, from its visibility at 2 m: a white layer on the ground where it is low (fog below 1 km, mist below 5 km) with a yellow line around the mist and an orange one around the fog; the airfields as dots, yellow where there is mist on them and red where there is fog (hover one for its name and visibility), with a legend at the right; and the visibility around you when you are low, in it. Needs the model's near-surface fields beside the open collection (…hagl); one small request per time.">from the model: fog and mist</option>
             <option value="1">1 km</option>
             <option value="2">2 km</option>
             <option value="5">5 km</option>
@@ -369,8 +414,11 @@
     <div id="loadBlocks" class="load-blocks" aria-live="off">
       <div class="lb-top">
         <span class="lb-deck">
+          <button id="vcStepBack" class="icon deck" title="A time back: shows the time before this one (while the animation does not play)">&#x23EE;&#xFE0E;</button>
           <button id="vcPlay" class="icon play deck" title="Animate over time">&#x25B6;&#xFE0E;</button>
           <button id="vcStop" class="icon deck" title="Stop: end the animation and go back to the first time">&#x23F9;&#xFE0E;</button>
+          <button id="vcStepOn" class="icon deck" title="A time on: shows the time after this one (while the animation does not play)">&#x23ED;&#xFE0E;</button>
+          <button id="vcNow" class="deck now" title="Now: end the animation and show the time of the run nearest to the present">Now</button>
           <select id="vcSpeed" class="speed" title="Time per frame (at least; loading a new time can take longer)">
             <option value="250">0.25 s</option>
             <option value="500" selected>0.5 s</option>
@@ -400,12 +448,13 @@
     <div id="keysHint" class="keys-hint">Fly: <kbd>W</kbd><kbd>S</kbd> faster/slower, backwards · <kbd>↑</kbd><kbd>↓</kbd> nose down/up ·
       <kbd>←</kbd><kbd>→</kbd> roll · <kbd>A</kbd><kbd>D</kbd> rudder · <kbd>R</kbd> level · <kbd>Shift</kbd> boost ·
       <kbd>Space</kbd> stop · mouse: orbit</div>
+    <div id="fogLegend" class="fog-legend" hidden></div>
     <div id="tooltip" hidden></div>
     <div id="viewError" class="view-error" role="alert" hidden>
       <div id="viewErrorText"></div>
       <div class="view-error-buttons">
-        <button id="viewErrorRetry">Try again</button>
-        <button id="viewErrorClose">Close</button>
+        <button id="viewErrorRetry" title="Does again what failed.">Try again</button>
+        <button id="viewErrorClose" title="Hides this message.">Close</button>
       </div>
     </div>
     <div id="overlay" hidden>
@@ -414,7 +463,7 @@
         <div id="loadTitle" class="load-title">Loading…</div>
         <div class="bar"><div id="loadBar"></div></div>
         <div id="loadDetail" class="load-detail"></div>
-        <button id="cancel2">Cancel</button>
+        <button id="cancel2" title="Stops this load.">Cancel</button>
       </div>
     </div>
   </main>

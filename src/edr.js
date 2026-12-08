@@ -124,6 +124,75 @@ export function buildCubeUrl({ collectionUrl, instance, bbox, datetime, params, 
   return `${base}?${q.join('&')}`;
 }
 
+// One column of the model: the values of some parameters on every model level at a point. An EDR position query, a
+// few kB whatever the size of the grid. Returns per parameter a Map of level value → value (levels without data
+// there are left out).
+export async function loadLevelColumn({ collectionUrl, instance, lon, lat, datetime, params, levels }, { signal } = {}) {
+  const base = collectionUrl.replace(/\/+$/, '') + (instance ? `/instances/${encodeURIComponent(instance)}` : '') + '/position';
+  const q = [`coords=${encodeURIComponent(`POINT(${lon} ${lat})`)}`, `z=${Math.min(...levels)}/${Math.max(...levels)}`];
+  if (datetime) q.push(`datetime=${datetime}`);
+  q.push(`parameter-name=${params.join(',')}`);
+  const json = await fetchJSON(`${base}?${q.join('&')}`, { signal, retries: 0 }); // not worth waiting for
+  const out = Object.fromEntries(params.map((name) => [name, new Map()]));
+  for (const cov of coveragesOf(json)) {
+    const zv = axisValues(cov.domain?.axes?.z);
+    if (!zv) continue;
+    for (const name of params) {
+      const range = cov.ranges?.[name];
+      if (!range) continue;
+      forEachValue(range, (k, j, i, val) => {
+        if (val === val && val > FILL_VALUE) out[name].set(Number(zv[k]), val); // not outside the model domain
+      });
+    }
+  }
+  return out;
+}
+
+// Pressure (hPa) → ISA altitude (km), tropospheric + isothermal stratospheric layer.
+export function isaAltitudeKm(p) {
+  if (p >= 226.32) return 44.3308 * (1 - (p / 1013.25) ** 0.190263);
+  return 11 + 6.3416 * Math.log(226.32 / p);
+}
+
+/**
+ * The height (km) of every level of a column above its lowest level, from its pressure (a Map of level → hPa or Pa)
+ * and, when the column has them, its temperature and dew point (°C or K): the thickness of every layer from its
+ * own air (the hypsometric equation, with the virtual temperature where the dew point is known), so the heights are
+ * the model's. Without a temperature for every level: the ISA altitude of the pressures, which is a few percent
+ * off where the air is colder or warmer than the standard atmosphere.
+ * Returns { km: Map of level → km, fromModel: whether the temperature was used }.
+ */
+export function columnHeightsKm({ pressure, temperature, dewPoint }) {
+  const levels = [...pressure.keys()].filter((l) => pressure.get(l) > 0).sort((a, b) => pressure.get(b) - pressure.get(a)); // the lowest first
+  const km = new Map();
+  if (!levels.length) return { km, fromModel: false };
+  const toHpa = pressure.get(levels[0]) > 2000 ? 0.01 : 1; // Pa: no air is at 2000 hPa
+  const hpa = (l) => pressure.get(l) * toHpa;
+  const fromModel = !!temperature && levels.every((l) => temperature.has(l));
+  if (!fromModel) {
+    const surface = isaAltitudeKm(hpa(levels[0]));
+    for (const l of levels) km.set(l, isaAltitudeKm(hpa(l)) - surface);
+    return { km, fromModel };
+  }
+  const zero = temperature.get(levels[0]) > 100 ? 273.15 : 0; // of the values: K, or °C (no air is above 100 °C)
+  // Virtual temperature (K): that of dry air as light as this air with its water vapour
+  const virtual = (l) => {
+    const t = temperature.get(l) - zero; // °C
+    if (!dewPoint?.has(l)) return t + 273.15;
+    const td = Math.min(dewPoint.get(l) - zero, t);
+    const e = 6.1094 * Math.exp((17.625 * td) / (td + 243.04)); // vapour pressure, hPa
+    return (t + 273.15) * (1 + 0.61 * ((0.622 * e) / Math.max(hpa(l) - e, 1e-6)));
+  };
+  let h = 0;
+  km.set(levels[0], 0);
+  for (let n = 1; n < levels.length; n++) {
+    // R T / g of the layer's mean air, times the logarithm of the pressures across it
+    h += ((287.053 * 0.5 * (virtual(levels[n]) + virtual(levels[n - 1]))) / 9.80665) * Math.log(hpa(levels[n - 1]) / hpa(levels[n])) / 1000;
+    km.set(levels[n], h);
+  }
+  return { km, fromModel };
+}
+
 function coveragesOf(json) {
   if (json.type === 'CoverageCollection') {
     return json.coverages.map((c) => ({ domain: c.domain || json.domain, ranges: c.ranges }));

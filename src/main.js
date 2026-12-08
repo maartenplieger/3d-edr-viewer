@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import * as topojson from 'topojson-client';
 import { VECTOR_LAYER, drawVectorMap, landPolygons, gridProjection } from './vectormap.js';
-import { fetchJSON, parseTemporalValues, parseCubeUrl, toIso, loadCube, MAX_POINTS_PER_LEVEL } from './edr.js';
+import { fetchJSON, parseTemporalValues, parseCubeUrl, toIso, loadCube, loadLevelColumn, columnHeightsKm, isaAltitudeKm, MAX_POINTS_PER_LEVEL } from './edr.js';
 import { frameStoreUsage, clearFrames, evictFrames, storeLimit } from './framestore.js';
 import { marchingCubes } from './isosurface.js';
 import { COLORMAP_NAMES, makeColormapTexture, drawColorbar, hexToRgb } from './colormaps.js';
@@ -11,6 +11,7 @@ import { nativeCubeCrs, bboxToRot, bboxToGeo } from './gridcrs.js';
 import { Streamlines } from './streamlines.js';
 import { KNMI_BUILDINGS } from './knmibuildings.js';
 import { cloudFromHumidity } from './clouds.js';
+import { surfaceCollectionUrl, visibilityParamOf, visibilityField, visibilityAt, visibilityName, visibilityText, fogPicture, MIST_HIDES, FOG_HIDES, FOG_M, MIST_M } from './fog.js';
 import { sunPosition, moonPosition, skyEcef, enuFrame, dot, ecefOf } from './sun.js';
 import { STARS, STAR_NAMES } from './stars.js';
 import { makeGlobe, EARTH_RADIUS } from './globe.js';
@@ -31,6 +32,8 @@ const WMS_URL = 'https://geoservices.knmi.nl/wms?DATASET=baselayers&';
 // Natural Earth 1:50M countries (world-atlas 2.0.2), in the repository (public/data, 756 kB, 230 kB gzipped), so no
 // remote service is asked for it; the 1:10M file would be 3.7 MB. Absolute, as the vector worker fetches it too.
 const BORDERS_URL = new URL('data/countries-50m.json', document.baseURI).href;
+// The large and medium airports of the world (OurAirports, public domain): [lon, lat, 1 for a large one, code, name]
+const AIRFIELDS_URL = new URL('data/airfields.json', document.baseURI).href;
 
 // Derived parameter: wind speed with the wind direction, for streamlines. Offered when a collection has both
 // wind_speed… and wind_from_direction… or wind_direction… (any separator, same suffix); the direction is where
@@ -63,7 +66,7 @@ const CLOUD_RH_PARAM = 'relative_humidity_derived';
 const PLAIN_LAYER = 'plain:ground';
 const PLAIN_GROUND = 0x6f7d52; // grass and soil
 
-// The look of the derived clouds (as preset fields, see applyStyle): applied by the cloud presets, and when the
+// The look of the derived clouds (as preset fields, see applyStyle; a vertical scale of 1 is true scale): applied by the cloud presets, and when the
 // parameter is switched to Clouds by hand (see styleForSelection)
 const CLOUD_STYLE = {
   renderMode: 'volume',
@@ -74,7 +77,7 @@ const CLOUD_STYLE = {
   cloudRh: 50,
   threshold: 80.5,
   density: 1.6,
-  vscale: 2,
+  vscale: 10,
 };
 function cloudPairOf(collection) {
   const ids = Object.keys(collection?.parameter_names || {});
@@ -130,17 +133,36 @@ function verticalOf(collection) {
 const pressureParamOf = (collection) =>
   Object.keys(collection?.parameter_names || {}).find((id) => /^air[-_]pressure[-_]ml$/.test(id)) || 'air_pressure_ml';
 
-// The clouds from space (see the presets of that name) for a collection of the DINI sounding data: the clouds
-// moving with the wind, on the globe, seen from high above the south of the domain
-const cloudsFromSpace = (where, collectionUrl, more = {}) => ({
-  name: `Clouds from space – DINI sounding, ${where}`,
-  description: 'The clouds moving with the wind, on the globe, seen from high above the south of the domain: cloud fraction from temperature and dew point, filled above 80.5% in greys, vertical scale ×1, 150 km visibility, with the sun, moon and star names and the minimap; orbiting with the mouse',
-  collectionUrl,
+// Vertical coordinate "Height per level" (vmode 'heights'): every model level at one height above the surface, from
+// the pressure, temperature and dew point in one column of the model (see ensureLevelHeights, columnHeightsKm). Unlike Pressure altitude it needs no pressure field
+// with every time, and the scene keeps its shape from time to time (so the in-between frames stay on the GPU); the
+// heights do not follow the terrain or the weather.
+// Levels at their own height in the scene, instead of evenly spaced
+const placedByHeight = (g) => g.vkind === 'pressure' || g.vkind === 'height' ||
+  (g.vmode === 'pressure' && !!g.data[g.pressureParam]) || (g.vmode === 'heights' && !!g.levelKm);
+const levelHeights = new Map(); // collection URL → Map of level → km, once loaded
+// The heights (km) of these levels (top first), or null when they are not known (yet), or not all of them
+function levelHeightsOf(collectionUrl, levels) {
+  const known = levelHeights.get(collectionUrl);
+  if (!known) return null;
+  const km = levels.map((l) => known.get(l));
+  return km.every((v, k) => v === v && v != null && (k === 0 || v < km[k - 1])) ? km : null;
+}
+
+// The clouds from space (see the presets of that name) for the DINI model levels of geoservices.knmi.nl: the clouds
+// moving with the wind, on the globe, seen from high above the south of the domain.
+// With step 2 geoservices sends every 2nd cell of the native grid (resolution-x/-y): a time is 44 levels of 338×282
+// of the 676×564 cells with four parameters, some 18 MB to download. In 4 requests of 11 levels, as many as the
+// server handles at once.
+const cloudsFromSpace = (more = {}) => ({
+  name: 'Clouds from space – DINI (geoservices)',
+  description: 'The clouds moving with the wind, on the globe, seen from high above the south of the domain: cloud fraction from temperature and dew point, filled above 80.5% in greys, the model levels at their height, in true scale (vertical scale ×1), 150 km visibility, with the sun, moon and star names and the minimap; orbiting with the mouse. A time is some 18 MB to load.',
+  collectionUrl: DEFAULT_COLLECTION,
   crs: 'native',
   bbox: 'full',
-  stride: '2', // asked from the server as resolution-x/-y: 338×282 of the 676×564 cells
+  stride: '2', // every 2nd cell, from the server: 338×282 of the 676×564 cells
   levelStep: 2,
-  levelsPerRequest: 90, // all four parameters, all 44 levels in one request
+  levelsPerRequest: 11, // all four parameters, the 44 levels in 4 requests
   parameter: CLOUD_WIND_OPTION,
   levels: [4, 90],
   ...CLOUD_STYLE,
@@ -161,11 +183,11 @@ const cloudsFromSpace = (where, collectionUrl, more = {}) => ({
   view: { azimuth: 190, elevation: 42, distance: 1 }, // from the south, high above Spain
   ...more,
 });
-// The DINI model levels from the adaguc-server behind the KNMI geoweb gateway
-const GATEWAY_DINI_COLLECTION = 'https://geoweb-adaguc-tyk-gateway.geoweb.knmi.cloud/edr/collections/uwcw-ha-det-dini-5p5km.ml';
 // One-click views. collectionUrl: switch to this collection first (latest instance);
 // crs: 'native' = the model's own grid (when the collection offers it), otherwise EPSG:4326;
 // bbox: 'full' = model domain extent, or [W, S, E, N]; levels: 'all' or [from, to];
+// vmode: the vertical coordinate of model levels ('heights', 'pressure' or 'level'; presets without it use 'heights':
+// every level at its height, see placedByHeight);
 // stride: horizontal step ('auto' or 1–8); levelStep: vertical step (every n-th level, 1–8); gridCells: draw the grid cells;
 // sky / earth: sky with horizon and stars, earth surface around the data;
 // threshold sets the first isosurface value (also the volume's fill threshold); density: volume density (0.05–20);
@@ -183,8 +205,9 @@ const GATEWAY_DINI_COLLECTION = 'https://geoweb-adaguc-tyk-gateway.geoweb.knmi.c
 // times in the background while not animating (presets without it switch that off).
 const PRESETS = [
   {
-    name: 'Jet stream – DINI (uwcw-ha-det-dini-5p5km, geoservices)',
-    description: 'KNMI UWCW HARMONIE DINI 5.5 km from geoservices.knmi.nl, on its native rotated pole grid: wind speed on the full domain, every 4th model level from level 4, 4×4 averaged, volume filled above 50 kt, vertical scale ×3',
+    name: 'Jet stream – DINI (geoservices)',
+    featured: true,
+    description: 'KNMI UWCW HARMONIE DINI 5.5 km from geoservices.knmi.nl, on its native rotated pole grid: wind speed on the full domain, every 4th model level from level 4, 4×4 averaged, volume filled above 50 kt, vertical scale ×50',
     collectionUrl: DEFAULT_COLLECTION,
     crs: 'native', // the model's rotated pole grid, without resampling to lon/lat
     bbox: 'full',
@@ -197,7 +220,7 @@ const PRESETS = [
     volStyle: '0', // 0 = fill above, 1 = fill below, 2 = band
     threshold: 50,
     density: 2.2,
-    vscale: 3,
+    vscale: 50, // the jet stream, 10 km up, some 500 km of the map high: it stands out over the 3700 km of the domain
     sky: true,
     earth: true,
     globe: false,
@@ -208,7 +231,7 @@ const PRESETS = [
   },
   {
     name: 'Jet stream core on the globe – DINI (geoservices)',
-    description: 'As the DINI preset, on the globe at night: only the core of the jet stream (volume filled above 93.5 kt, coloured over the filled range), with the sun, moon and stars at the shown time and the star names, vertical scale ×5',
+    description: 'As the DINI preset, on the globe at night: only the core of the jet stream (volume filled above 93.5 kt, coloured over the filled range), with the sun, moon and stars at the shown time and the star names, vertical scale ×25',
     collectionUrl: DEFAULT_COLLECTION,
     crs: 'native',
     bbox: 'full',
@@ -221,7 +244,7 @@ const PRESETS = [
     volStyle: '0',
     threshold: 93.5,
     density: 0.83,
-    vscale: 5,
+    vscale: 25,
     sky: true,
     earth: true,
     globe: true,
@@ -247,7 +270,7 @@ const PRESETS = [
     volStyle: '0',
     threshold: 33,
     density: 0.8,
-    vscale: 4,
+    vscale: 20,
     sky: true,
     earth: true,
     globe: true,
@@ -259,7 +282,7 @@ const PRESETS = [
   },
   {
     name: 'Jet stream – Nordic (MEPS, meteocore)',
-    description: 'MEPS forecast from FMI meteocore: wind speed on 13 pressure levels (1000–50 hPa) at their height, resampled by the server to 300×300 points, volume filled above 25 m/s (≈ 50 kt), vertical scale ×15',
+    description: 'MEPS forecast from FMI meteocore: wind speed on 13 pressure levels (1000–50 hPa) at their height, resampled by the server to 300×300 points, volume filled above 25 m/s (≈ 50 kt), vertical scale ×75',
     collectionUrl: 'https://meteocore.app.meteo.fi/edr/collections/meps-netcdf-pressure',
     crs: '',
     bbox: 'full',
@@ -273,7 +296,7 @@ const PRESETS = [
     volStyle: '0',
     threshold: 25,
     density: 2.2,
-    vscale: 15,
+    vscale: 75,
     sky: true,
     earth: true,
     globe: false,
@@ -282,161 +305,20 @@ const PRESETS = [
     tour: false,
     baseLayer: VECTOR_LAYER,
   },
-  {
-    name: 'Jet stream – DINI sounding (KNMI geoweb gateway)',
-    featured: true,
-    prefetch: 3, // 3 times ahead while animating
-    bgLoad: true, // and the other times in the background while not
-    description: 'KNMI UWCW HARMONIE DINI 5.5 km from the adaguc-server behind the KNMI geoweb gateway, on its native rotated pole grid: wind speed on the full domain, every 4th model level from level 4, every 4th cell chosen by the server, volume filled above 50 kt, vertical scale ×3',
-    collectionUrl: GATEWAY_DINI_COLLECTION,
-    crs: 'native',
-    bbox: 'full',
-    stride: '4', // asked from the server as resolution-x/-y: 169×141 of the 676×564 cells
-    levelStep: 4,
-    // All 22 levels in one request: 1.2–2.2 s on the gateway; 2 to 11 requests take 2.3–4.6 s
-    levelsPerRequest: 90,
-    parameter: 'wind_speed_ml',
-    levels: [4, 90],
-    renderMode: 'volume',
-    volStyle: '0',
-    threshold: 50,
-    density: 2.2,
-    vscale: 3,
-    sky: true,
-    earth: true,
-    globe: false,
-    sun: false,
-    starNames: false,
-    tour: false,
-    baseLayer: VECTOR_LAYER,
-  },
-  // For the time being: an adaguc-server in Docker with resolution-x/-y on the native grid. Only offered when the
-  // viewer itself runs on this machine.
-  ...(['localhost', '127.0.0.1', 'plieger-precision-5680'].includes(location.hostname) ? [{
-    name: 'Jet stream – DINI sounding, Zarr on disk (adaguc-server in Docker)',
-    description: 'As the DINI sounding preset, from the same model output stored as Zarr on disk (one store per run and time step), read by the Zarr reader of the adaguc-server in Docker on plieger-precision-5680: wind speed on the full domain, every 4th model level from level 4, every 4th cell chosen by the server, volume filled above 50 kt, vertical scale ×6',
-    collectionUrl: 'https://plieger-precision-5680/edr/collections/uwcw_ha43_dini_sounding_zarr_disk',
-    crs: 'native',
-    bbox: 'full',
-    stride: '4', // asked from the server as resolution-x/-y: 169×141 of the 676×564 cells
-    levelStep: 4,
-    // All 22 levels in one request: 0.25 s with ADAGUC_CHUNK_CACHE_MB=128. The stores are chunked per column of all
-    // levels; the server keeps the decoded chunks during a request, so more requests only repeat that work.
-    levelsPerRequest: 90,
-    parameter: 'wind-speed-ml',
-    levels: [4, 90],
-    renderMode: 'volume',
-    volStyle: '0',
-    threshold: 50,
-    density: 2.2,
-    vscale: 6,
-    sky: true,
-    earth: true,
-    globe: false,
-    sun: false,
-    starNames: false,
-    tour: false,
-    baseLayer: VECTOR_LAYER,
-  }, {
-    name: 'Clouds – DINI sounding, Zarr on disk (adaguc-server in Docker)',
-    description: 'The Zarr stores on disk of the Zarr on disk preset: cloud fraction derived from air temperature and dew point (clouds from 50% relative humidity) on the full domain, every 2nd model level from level 4, every 2nd cell chosen by the server, volume filled above 80.5% in greys over 0–100%, vertical scale ×1, continuous in-between frames, with the sun, moon and star names, walking from De Bilt with 150 km visibility',
-    collectionUrl: 'https://plieger-precision-5680/edr/collections/uwcw_ha43_dini_sounding_zarr_disk',
-    crs: 'native',
-    bbox: 'full',
-    stride: '2', // asked from the server as resolution-x/-y: 338×282 of the 676×564 cells
-    levelStep: 2,
-    levelsPerRequest: 90, // both parameters, all 44 levels in one request
-    parameter: CLOUD_OPTION,
-    levels: [4, 90],
-    ...CLOUD_STYLE,
-    vscale: 1, // walking: heights as little stretched as the scene allows
-    walk: true, // starts walking
-    walkHeight: 5, // m: also after another height was chosen
-    realLight: true, // the sky, the clouds and the ground in the light of the time
-    visibility: 150, // km
-    box: false, // no box around the data: from the ground its edges are lines across the sky
-    minimap: true,
-    baseLayer: VECTOR_LAYER, // land and sea from Natural Earth vectors
-    sky: true,
-    earth: true,
-    globe: false,
-    sun: true, // the sun and moon at the shown time
-    starNames: true,
-    tween: -1, // continuous: on the GPU while only the volume is shown
-    frameTime: 4000, // 4 s per time of the animation
-    tour: false,
-  }, {
-    name: 'Clouds moving with the wind – DINI sounding, Zarr on disk (adaguc-server in Docker)',
-    description: 'As the clouds preset, with the wind speed and direction loaded too: between two times of the animation the clouds move with the wind from where they were to where they will be, instead of fading out there and in here (which makes them shrink and grow)',
-    collectionUrl: 'https://plieger-precision-5680/edr/collections/uwcw_ha43_dini_sounding_zarr_disk',
-    crs: 'native',
-    bbox: 'full',
-    stride: '2', // asked from the server as resolution-x/-y: 338×282 of the 676×564 cells
-    levelStep: 2,
-    levelsPerRequest: 90, // all four parameters, all 44 levels in one request
-    parameter: CLOUD_WIND_OPTION,
-    levels: [4, 90],
-    ...CLOUD_STYLE,
-    vscale: 1, // walking: heights as little stretched as the scene allows
-    walk: true, // starts walking
-    walkHeight: 5, // m: also after another height was chosen
-    realLight: true, // the sky, the clouds and the ground in the light of the time
-    visibility: 150, // km
-    box: false, // no box around the data: from the ground its edges are lines across the sky
-    minimap: true,
-    baseLayer: VECTOR_LAYER, // land and sea from Natural Earth vectors
-    sky: true,
-    earth: true,
-    globe: false,
-    sun: true, // the sun and moon at the shown time
-    starNames: true,
-    tween: -1, // continuous: on the GPU while only the volume is shown
-    frameTime: 4000, // 4 s per time of the animation
-    tour: false,
-  }, cloudsFromSpace('Zarr on disk (adaguc-server in Docker)', 'https://plieger-precision-5680/edr/collections/uwcw_ha43_dini_sounding_zarr_disk'), {
-    name: 'Rain in 3D – radar composite (adaguc-server in Docker)',
-    description: '3D radar composite of the Netherlands from the adaguc-server in Docker on plieger-precision-5680, on its native polar stereographic grid: reflectivity on 40 heights from 0.125 to 9.875 km, every 2nd cell (2 km), volume filled above 15 dBZ, vertical scale ×3, seven times of 5 minutes',
-    collectionUrl: 'https://plieger-precision-5680/edr/collections/radar3d_netcdf.radar3d',
-    crs: 'native', // the radar's own polar stereographic grid of 700×765 cells of 1 km, without resampling to lon/lat
-    bbox: 'full',
-    stride: '2', // asked from the server as resolution-x/-y: every 2nd cell, 350×383
-    levelStep: 1,
-    // Above 10 km there is hardly an echo. In 4 requests, as many as the server handles at once: 0.9 s for a time,
-    // against 1.2 s in one request (measured with the adaguc-server on localhost).
-    levels: [0.125, 9.875],
-    levelsPerRequest: 10,
-    parameter: '3d_composite',
-    renderMode: 'volume',
-    volStyle: '0',
-    threshold: 15,
-    density: 5,
-    quality: 500, // the showers are small in the area: fewer steps show as stripes
-    vscale: 3, // 7 km of showers 30 km across: more would turn them into columns
-    sky: true,
-    earth: true,
-    globe: false,
-    sun: false,
-    starNames: false,
-    tour: false,
-    baseLayer: VECTOR_LAYER,
-    view: { azimuth: 200, elevation: 28.5, distance: 0.7 }, // closer than the whole area: the rain is a small part of it
-  }] : []),
-  // The clouds from space from the KNMI geoweb gateway. Its fastest: 4 requests of 11 levels, 14–16 s for a time
-  // (91 MB of JSON), against 19 s in one request and 20 s in 8; 2 requests take 14–17 s. Also the fastest in a
-  // 20-minute test under constant load, after the gateway's autoscaling had added capacity (loads 25% faster after
-  // 5–10 min): 16 s in 4 requests, 17–19 s in 2, 20 s in 8 or 11, 23 s in one.
-  cloudsFromSpace('KNMI geoweb gateway', GATEWAY_DINI_COLLECTION, { levelsPerRequest: 11, featured: true, prefetch: 3, bgLoad: true }),
+  cloudsFromSpace({ featured: true }),
   // The same clouds from a plane: flying through them by itself, in the light of the time
-  cloudsFromSpace('KNMI geoweb gateway', GATEWAY_DINI_COLLECTION, {
-    name: 'Clouds by plane – DINI sounding, KNMI geoweb gateway',
-    description: 'The clouds moving with the wind on the globe, seen from a plane that flies through them by itself (Fly around as plane, slow), in the light there really is at the shown time (Realistic light), with the animation playing at 8 s per time: cloud fraction from temperature and dew point, filled above 80.5%, vertical scale ×1, 150 km visibility',
-    levelsPerRequest: 11, featured: true, prefetch: 3, bgLoad: true,
+  cloudsFromSpace({
+    name: 'Clouds by plane – DINI (geoservices)',
+    description: 'The clouds moving with the wind on the globe, seen from a plane that flies through them by itself (Fly around as plane, slow), in the light there really is at the shown time (Realistic light), with the animation playing at 8 s per time: cloud fraction from temperature and dew point, filled above 80.5%, the model levels at their height, in true scale (vertical scale ×1), 150 km visibility. A time is some 18 MB to load, so the animation waits for the times it has not loaded yet.',
+    featured: true,
     gridCells: false, realLight: true, tour: 'plane-slow',
     frameTime: 8000, play: true, // the animation starts, 8 s per time
     smooth: true, // always moving: 30 frames a second matter more than the last pixel of the clouds
   }),
 ];
-const KM_SCALE = 5; // world units per km of altitude in pressure-altitude mode
+// Scene units per km of height at vertical scale ×1: 1, as the map has (a unit per km), so everything in true scale
+// then. The vertical scale is the only thing that stretches the heights of the data.
+const KM_SCALE = 1;
 const MAX_ISO_LINES = 4;
 
 const $ = (id) => document.getElementById(id);
@@ -461,7 +343,17 @@ const canvas = $('c');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 
-// Faster while moving (Appearance, off unless ticked): while the camera moves (walking, flying, orbiting, flying around) the view is
+// The clock everything that moves by itself goes by (flying around, the animation, the sky): the real time, or
+// while a movie is recorded the time of the frame being drawn (see recordMovie), which goes on a frame at a time
+// however long a frame takes. After a movie the clock goes on from where the movie ended (clockOffset), so nothing
+// jumps.
+const movie = { active: false, now: 0, waiters: [], stop: null };
+let clockOffset = 0;
+const appNow = () => (movie.active ? movie.now : performance.now() - clockOffset);
+// The next frame: the next one the display shows, or the next one of the movie
+const nextFrame = () => new Promise((res) => (movie.active ? movie.waiters.push(res) : requestAnimationFrame(res)));
+
+// Faster while moving (Appearance → Performance, off unless ticked): while the camera moves (walking, flying, orbiting, flying around) the view is
 // drawn with fewer pixels, as many as keep it at 30 frames a second or more, and sharp again when it stands still.
 // Drawing the volume costs per pixel, most of all from the ground, where every pixel of the sky looks along all of
 // the data. The scale goes down fast when frames take long, and up again slowly (so it does not swing).
@@ -498,7 +390,7 @@ function movingFrame(now) {
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x0f1419);
 
-// Smooth (Appearance → Smooth, 30 fps): the volumes (the clouds, a jet stream) are drawn with fewer pixels and
+// Smooth (Appearance → Performance → Smooth, 30 fps): the volumes (the clouds, a jet stream) are drawn with fewer pixels and
 // scaled up over the rest of the view, which stays sharp: the map, the lines, the labels, the sky. A volume costs
 // per pixel (every pixel is a ray through the data, with tens of samples), the rest of the scene next to nothing,
 // and a volume is soft, so it loses little. As many pixels as keep the view at 30 frames a second or more: the
@@ -534,7 +426,7 @@ function shownVolumes() {
 // Draws the view: as always, or with Smooth the volumes with fewer pixels
 function drawView(now) {
   const volumes = shownVolumes();
-  const on = $('smoothOn').checked && volumes.length > 0;
+  const on = $('smoothOn').checked && volumes.length > 0 && !movie.active; // a movie has all its pixels
   const scale = !on || smooth.sharp ? 1 : smooth.scale;
   smooth.shown = scale;
   if (on && !smooth.sharp) smoothPace(now);
@@ -544,6 +436,7 @@ function drawView(now) {
   for (const mesh of volumes) mesh.layers.set(scale < 1 ? 1 : 0);
   if (scale >= 1) {
     renderer.render(scene, camera);
+    drawOverVolumes();
     return;
   }
   const size = renderer.getDrawingBufferSize(smooth.size);
@@ -576,6 +469,22 @@ function drawView(now) {
   renderer.autoClear = false;
   renderer.render(smooth.scene, smooth.camera);
   renderer.autoClear = true;
+  drawOverVolumes();
+}
+// What shows through the volumes: drawn once more at the end, over them (also over their smaller picture with
+// Smooth), on a layer of its own. Still behind what is in front of it in the scene: the Earth, the ground.
+// The airfields of fog and mist are: a cloud over an airfield does not hide its dot.
+const OVER_VOLUMES = 2;
+function drawOverVolumes() {
+  if (!fogGroup.visible || !airfields.points.length) return;
+  const background = scene.background;
+  scene.background = null; // nothing is wiped
+  renderer.autoClear = false;
+  camera.layers.set(OVER_VOLUMES);
+  renderer.render(scene, camera);
+  camera.layers.set(0);
+  renderer.autoClear = true;
+  scene.background = background;
 }
 // The scale of the volumes by how long frames take: measured over frames that follow each other (a pause in
 // drawing in between, when nothing changed, does not count: see smoothIdle), however long they take
@@ -904,7 +813,8 @@ const groundGroup = new THREE.Group();
 const gridGroup = new THREE.Group(); // the grid cells in use, see buildGridCells
 const earthGroup = new THREE.Group(); // the earth surface around the data, see buildEarth
 const streamlines = new Streamlines(4000); // moving with the derived wind, see buildStreamlines
-dataGroup.add(isoGroup, sliceGroup, mapGroup, boxGroup, volumeGroup, groundGroup, gridGroup, earthGroup, streamlines.object);
+const fogGroup = new THREE.Group(); // fog and mist on the ground, from the model's visibility (see updateFog)
+dataGroup.add(isoGroup, sliceGroup, mapGroup, boxGroup, volumeGroup, groundGroup, gridGroup, fogGroup, earthGroup, streamlines.object);
 const labelGroup = new THREE.Group(); // kept unscaled so text is not stretched
 scene.add(dataGroup, labelGroup);
 
@@ -1011,20 +921,23 @@ const hazeAir = { density: 0, top: HAZE_TOP_KM }; // per km, and km above the ey
 const hazeShown = new THREE.Color();
 // How much shows through the haze along a line of sight, by the sine of its elevation
 const hazeClear = (sinE) => (hazeAir.density > 0 ? Math.exp(-hazeAir.density * Math.min(hazeAir.top / Math.max(sinE, 5e-4), 1000)) : 1);
-const walkVisibility = () => Number($('vcWalkVisibility').value); // km, 0 = off
+// Visibility "from the model" (see updateFog): the visibility is the model's, where the camera is
+const fog = { km: 0, url: null, about: null, fields: new Map(), mesh: null, tex: null, built: null, told: '', shownA: null, shownB: null, shownStep: 0 };
+const fogOn = () => $('vcWalkVisibility').value === 'model';
+const walkVisibility = () => (fogOn() ? fog.km : Number($('vcWalkVisibility').value)); // km, 0 = off
 function updateHaze() {
   const visibility = state.geo ? walkVisibility() : 0;
   hazeAir.density = visibility > 0 ? 3 / visibility : 0;
   let eyeKm = 0;
   if (visibility > 0) {
-    eyeKm = Math.max((altitudeOf(camera.position) - groundUnder(camera.position)) / walkStretch(), 0); // above the ground, real
+    eyeKm = Math.max((altitudeOf(camera.position) - groundUnder(camera.position)) / heightStretch(), 0); // above the ground, real
     hazeAir.top = Math.max(HAZE_TOP_KM - eyeKm, 0);
     if (realLight.on) airFog.color.copy(realLight.haze);
     else airFog.color.copy(HAZE_NIGHT).lerp(HAZE_DAY, sunState.dir ? skyDomeMaterial.uniforms.daylight.value : 1);
     // From above the haze only the last part of the way to the ground is in it, and that way is steep: as much
     // shorter as the heights of the scene are stretched (from within the haze you look along the ground)
     const above = THREE.MathUtils.clamp((eyeKm - HAZE_TOP_KM) / (2 * HAZE_TOP_KM), 0, 1);
-    airFog.density = hazeAir.density * Math.min(1, HAZE_TOP_KM / Math.max(eyeKm, 1e-6)) * (1 + above * (1 / walkStretch() - 1));
+    airFog.density = hazeAir.density * Math.min(1, HAZE_TOP_KM / Math.max(eyeKm, 1e-6)) * (1 + above * (1 / heightStretch() - 1));
     skyDomeMaterial.uniforms.hazeBelow.value = eyeKm > HAZE_TOP_KM ? HAZE_TOP_KM : 1000;
     hazeShown.copy(airFog.color).convertLinearToSRGB(); // the sky's shader writes colours as shown
     skyDomeMaterial.uniforms.hazeColor.value.set(hazeShown.r, hazeShown.g, hazeShown.b);
@@ -1047,7 +960,7 @@ function updateHaze() {
     const u = volumeUniforms;
     u.fogEye.value.copy(camera.position);
     upAt(camera.position, u.fogUp.value);
-    u.fogStretch.value = walkStretch();
+    u.fogStretch.value = heightStretch();
     u.fogTop.value = HAZE_TOP_KM;
     u.fogEyeH.value = eyeKm;
     u.fogGround.value = EARTH_RADIUS + groundUnder(camera.position);
@@ -1082,8 +995,7 @@ const deg = THREE.MathUtils.degToRad;
 const FLY = {
   maxSpeed: 0.15, // fraction of the scene extent per second, ×2 with Shift: never fast
   // The throttle starts slowly and builds up: the speed grows by this part of itself per second (so it doubles in
-  // under a second), from a start speed that is low near the ground (startSpeed, scene km/s: a walking pace for
-  // the stretched walker) and higher the higher you are (startPerHeight of the height above the ground, per second)
+  // under a second), from a start speed that is low near the ground (startSpeed, scene km/s) and higher the higher you are (startPerHeight of the height above the ground, per second)
   growth: 0.9,
   startSpeed: 0.03,
   startPerHeight: 0.15,
@@ -1121,34 +1033,59 @@ const TOUR = { period: 120, bob: THREE.MathUtils.degToRad(6), bobPeriod: 40, set
 // slow: Fly around slow, a turn in four times as long; still: View from space, the same place to look from (all of
 // the data in view, from where you were looking) without circling: the camera goes there and stays
 const TOUR_SLOW = 4;
-const tour = { active: false, slow: false, still: false, plane: false, time: 0, settle: 0, distance: 0, elevation: 0, shown: null };
+const tour = { active: false, slow: false, still: false, plane: false, ship: false, time: 0, settle: 0, distance: 0, elevation: 0, shown: null };
 // Fly around as a plane (Move): the camera flies through the data by itself, like a fast plane on autopilot. Its
 // course is a figure of eight over the data area (PLANE.across and PLANE.along of its width and depth), a lap in
-// PLANE.period seconds, climbing and descending between PLANE.low and PLANE.high of the data's height; the nose
+// PLANE.period seconds. Its height changes all the time, within what a plane flies: it climbs and descends between
+// PLANE.low and PLANE.high of the data's height (two waves of different length over each other, so no two
+// stretches are alike: lowest at the start of a lap and a third and two thirds on, highest in between), and once a
+// lap it goes slowly up to PLANE.top of it and down again (where the course crosses itself, over the middle of the
+// area), above the clouds for a while.
+// Fly around as a space ship: the same course in PLANE.shipPace times as long, and in the two stretches before and
+// after the middle, where the plane is at its highest, far up: to PLANE.space km of the map (100 km in true scale;
+// at least well above the data, where its heights are stretched) and back, for the view from space (some 6% of
+// the lap above half of that each time). The nose
 // points along the course, a little down (PLANE.nose), and it banks into its turns, more the tighter they are. On
 // the globe the same course lies over the curved data. It starts from where the camera is, easing onto the course
 // in PLANE.settle seconds. Slow: the same course in TOUR_SLOW times as long, banking less. A flight key takes over from the autopilot as it flies; the mouse goes back to orbiting
 // (or looking around).
 const PLANE = {
-  period: 150, across: 0.36, along: 0.22, low: 0.3, high: 0.5, climbs: 2, settle: 4,
+  period: 150, across: 0.36, along: 0.22, low: 0.22, high: 0.58, climbs: 3, ripple: 7, top: 0.84, space: 100, shipPace: 2, settle: 4,
   nose: THREE.MathUtils.degToRad(2), ahead: 0.6, bank: 5, maxBank: THREE.MathUtils.degToRad(40),
+  shipNose: THREE.MathUtils.degToRad(10), shipBank: 0.12, // the space ship: looking that far below the horizon, banking that part of the plane's
 };
 const planeTmp = {
   a: new THREE.Vector3(), b: new THREE.Vector3(), c: new THREE.Vector3(), f1: new THREE.Vector3(), f2: new THREE.Vector3(),
   up: new THREE.Vector3(), left: new THREE.Vector3(), m: new THREE.Matrix4(), o: new THREE.Vector3(), q: new THREE.Quaternion(), place: [],
 };
-// Where the plane is t seconds into its course, in the scene
+// How many times as long as PLANE.period a lap takes: the plane slow, the space ship
+const planePace = () => (tour.ship ? PLANE.shipPace : tour.slow ? TOUR_SLOW : 1);
+// Where the plane (or the space ship, see tour.ship) is t seconds into its course, in the scene
 function planeAt(t, out) {
   const { px, py, zmin, zmax } = state.geo;
   const th = (2 * Math.PI * t) / PLANE.period;
   const x = (px[0] + px.at(-1)) / 2 + PLANE.across * (px.at(-1) - px[0]) * Math.sin(th);
   const y = (py[0] + py.at(-1)) / 2 + PLANE.along * (py.at(-1) - py[0]) * Math.sin(2 * th);
-  const z = zmin + (zmax - zmin) * (PLANE.low + (PLANE.high - PLANE.low) * (0.5 + 0.5 * Math.sin(PLANE.climbs * th + 1)));
+  // Lowest at the start of a lap and a third and two thirds on, between the climbs; highest where those are
+  const wave = 0.5 + 0.5 * (-0.75 * Math.cos(PLANE.climbs * th) + 0.25 * Math.sin(PLANE.ripple * th + 1));
+  const usual = PLANE.low + (PLANE.high - PLANE.low) * wave;
+  const up = (0.5 - 0.5 * Math.cos(th)) ** 8; // 0 at the start of a lap, 1 half way: the climb above the clouds
+  const part = usual + (PLANE.top - usual) * up;
+  // Model levels at their height: between the same levels as when they are evenly spaced (most of them are low,
+  // where the weather is), not at that part of the height of the highest one
+  const g = state.grid, km = g.vmode === 'heights' && g.levelKm;
+  const ground = surfaceZ(), stretch = globe ? globe.vscale : vscale();
+  const inData = Math.max((km ? lerpArr(km, (km.length - 1) * (1 - part)) * KM_SCALE : zmin + (zmax - zmin) * part) - ground, 0.05 / stretch);
+  // The space ship far up, a third of a lap before and after the middle: the heights mixed by their logarithms, so
+  // the climb is as calm in its first kilometres as in its last tens
+  const far = tour.ship ? Math.max(0.5 + 0.5 * Math.cos(th - Math.PI / 3), 0.5 + 0.5 * Math.cos(th + Math.PI / 3)) ** 16 : 0; // a plane stays in the air
+  const space = Math.max(PLANE.space / stretch, 1.6 * (zmax - ground));
+  const z = ground + inData ** (1 - far) * space ** far;
   if (globe) return out.fromArray(globe.place(x, y, z, planeTmp.place));
   return out.set(x, y, z * vscale());
 }
 function planeTour(progress, dt) {
-  const slow = tour.slow ? TOUR_SLOW : 1; // Fly around as a plane, slow: the same course in four times as long
+  const slow = planePace(); // Fly around as a plane, slow: the same course in four times as long
   tour.time += progress / slow;
   const { a, b, c, f1, f2, up, left, m, o, q } = planeTmp;
   planeAt(tour.time, a);
@@ -1159,12 +1096,17 @@ function planeTour(progress, dt) {
   upAt(a, up);
   // Banking into the turn: by how fast the course turns (to the left: the left wing down)
   const turn = Math.atan2(left.crossVectors(f1, f2).dot(up), f1.dot(f2)) / (PLANE.ahead * slow); // rad/s, left positive
-  const bank = THREE.MathUtils.clamp(Math.atan(turn * PLANE.bank), -PLANE.maxBank, PLANE.maxBank);
+  // (the space ship an eighth of that, 5° at the most: its view stays level with the Earth's surface)
+  const bank = THREE.MathUtils.clamp(Math.atan(turn * PLANE.bank), -PLANE.maxBank, PLANE.maxBank) * (tour.ship ? PLANE.shipBank : 1);
   left.crossVectors(up, f1).normalize();
+  // The plane looks along its course, up when it climbs and down when it descends. The space ship looks along the
+  // ground under its course whatever it climbs (steeply, to space, where it would look away from the Earth)
+  if (tour.ship) f1.addScaledVector(up, -f1.dot(up)).normalize();
   // The nose a little down, for the ground and the clouds below; on the globe as far down as the horizon lies
-  // lower from that height (heights are stretched, so it is a long way down)
+  // lower from that height (10° from 100 km up). The space ship further down, so the horizon is in the upper part
+  // of the view and the Earth fills the rest, at any height
   const dip = globe ? Math.acos(Math.min(1, (EARTH_RADIUS + groundUnder(a)) / a.distanceTo(o.fromArray(globe.centre)))) : 0;
-  f1.addScaledVector(up, -Math.tan(PLANE.nose + dip)).normalize();
+  f1.addScaledVector(up, -Math.tan((tour.ship ? PLANE.shipNose : PLANE.nose) + dip)).normalize();
   up.multiplyScalar(Math.cos(bank)).addScaledVector(left, Math.sin(bank));
   q.setFromRotationMatrix(m.lookAt(o.set(0, 0, 0), f1, up));
   if (tour.settle < 1) {
@@ -1289,7 +1231,7 @@ function updateTour(dt) {
 function startFlight() {
   if (flight.active || !state.geo) return;
   // From the autopilot (Fly around as a plane) the keys take over at the speed it flew
-  const planeSpeed = tour.plane ? planeTmp.a.distanceTo(planeTmp.b) / (PLANE.ahead * (tour.slow ? TOUR_SLOW : 1)) : 0;
+  const planeSpeed = tour.plane ? planeTmp.a.distanceTo(planeTmp.b) / (PLANE.ahead * planePace()) : 0;
   if (tour.active) stopTour(); // the keys take over
   leaveLook();
   flight.speed = planeSpeed;
@@ -1423,8 +1365,10 @@ window.addEventListener('keydown', (e) => {
   if (e.code === 'Space') {
     // Space stops the flight (or the walk); it must not also press a focused button such as play
     if (document.activeElement?.tagName === 'BUTTON') document.activeElement.blur();
-    if (walk.active) stopWalking();
-    else if (flight.active) stopFlight();
+    if (walk.active) {
+      stopWalking();
+      flyKeys.add(e.code); // and while held your eyes go up, see walkStep
+    } else if (flight.active) stopFlight();
     else flyKeys.add(e.code); // orbiting: Space goes up, see orbitLift
   } else {
     flyKeys.add(e.code);
@@ -1491,17 +1435,17 @@ function fly(dt) {
 
 // ---------------------------------------------------------------- walking
 // Walk (view bar): over the Earth's surface like a person instead of flying. The eyes are 5 m above the ground
-// (Height beside it: from a person's 1.7 m up to 1 km),
-// stretched like every height (KM_SCALE scene units per km, times the vertical scale), the head stays upright and
-// the pace is set beside it (Pace: a car's 100 km/h by default; Shift goes three times as fast). The walker is stretched
-// like the heights, so the pace is too (see walkStretch): 5 km/h feels like walking, and covers 10× as much of the
-// map at vertical scale ×2. On the globe the ground curves away
+// (Height beside it: from a person's 1.7 m up to 1 km), the head stays upright and
+// the pace is set beside it (Pace: a car's 100 km/h by default; Shift goes three times as fast). The walker and the
+// pace are in true scale, on the map's km: the vertical scale stretches the heights of the data, not you.
+// On the globe the ground curves away
 // with the Earth. The ground is the map under the data, and outside it the earth surface around the data. These
 // are normally drawn well below the data and below each other; while walking they lie at the bottom of the data, a
 // hair apart (see walkLayers), so the map is under your feet, not a cliff above you. The labels along the box are
 // a quarter of their size meanwhile.
 //   W/S  forward / back       A/D  step left / right     ←/→  turn          ↑/↓  look up / down
 //   R    look straight ahead  Shift  3× the pace         Space stop         Esc  stop walking
+//   Space held: your eyes go up   Shift held while standing still: down (see setWalkEye)
 //   drag with the mouse: look around (the view follows the mouse, as in a panorama)
 // Switching it on glides down to De Bilt (the Netherlands), facing the KNMI tower with its white radar dome and the
 // KNMI buildings, which stand there as a reference for size (see knmiTower); switching it off leaves you where you
@@ -1527,12 +1471,29 @@ const walkTmp = {
   up: new THREE.Vector3(), right: new THREE.Vector3(), dir: new THREE.Vector3(), c: new THREE.Vector3(), p: new THREE.Vector3(),
   m: new THREE.Matrix4(), o: new THREE.Vector3(), q: new THREE.Quaternion(),
 };
-// How much bigger than a person the walker is: as much as every height in the scene is stretched (KM_SCALE scene
-// units per km, times the vertical scale). The eyes are that much higher, so the pace is that much faster too:
-// otherwise the ground goes by as slowly as seen from a tower, and walking at 5 km/h would hardly seem to move.
-const walkStretch = () => KM_SCALE * (globe ? globe.vscale : vscale());
+// Scene units per km of height of the data: the map's km (KM_SCALE), times the vertical scale. The height of the
+// KNMI is stretched with it (see placeKnmiTower); the walker and the pace are not: they have their true size on the
+// map, whatever the vertical scale.
+const heightStretch = () => KM_SCALE * (globe ? globe.vscale : vscale());
 const eyeKm = () => Number($('vcWalkHeight').value) / 1000; // Height in the view bar (m), as for a person
-const walkEye = () => eyeKm() * walkStretch();
+const walkEye = eyeKm; // in scene units: the map's km
+// Another eye height than the choices of Height, as the keys set it while walking (see walkStep): from a person's
+// 1.7 m up to 20 km, above the clouds. It is a choice of its own in the menu, which shows it.
+const WALK_EYE_KM = [0.0017, 20];
+function setWalkEye(km) {
+  const m = THREE.MathUtils.clamp(km, ...WALK_EYE_KM) * 1000, menu = $('vcWalkHeight');
+  let own = menu.querySelector('option[data-keys]');
+  if (!own) {
+    own = document.createElement('option');
+    own.dataset.keys = '1';
+    menu.append(own);
+  }
+  own.value = String(+m.toPrecision(6));
+  own.textContent = m < 1000 ? `${m.toFixed(m < 10 ? 1 : 0)} m` : `${(m / 1000).toFixed(m < 10000 ? 2 : 1)} km`;
+  menu.value = own.value;
+  walk.falling = true; // rises or sinks to it
+  requestRender();
+}
 const fmtPace = (kmh) => (kmh >= 3600 ? `${fmt(kmh / 3600, kmh < 36000 ? 1 : 0)} km/s` : `${fmt(kmh, kmh < 10 ? 1 : 0)} km/h`);
 const walkMoving = () => !!walk.landing || walk.falling || walk.pace !== 0 || walk.side !== 0 || walk.turn !== 0 || walk.look !== 0;
 const stopWalking = () => { walk.pace = walk.side = walk.turn = walk.look = 0; };
@@ -1552,28 +1513,45 @@ function setAltitude(p, h) {
   return p.sub(c).setLength(EARTH_RADIUS + h).add(c);
 }
 // The gap between the layers while walking, in scene units: far below the eyes
-const walkGap = () => 0.00025 * walkStretch(); // 25 cm for a person, whatever the eye height
+const walkGap = () => 0.00025; // 25 cm, whatever the eye height
 
 // While walking: the borders at the bottom of the data, the map under the data a hair below them and the earth
 // around it a hair below that (normally they are drawn well apart: see buildBorders, buildGround, buildEarth), and
 // the labels along the box small. Flat by moving the groups up, on the globe by scaling them about the Earth's
 // centre. Called every walking frame, as these are rebuilt with a new area or vertical scale; off puts them back.
 let layersLifted = false; // walkLayers(true) laid them at the bottom of the data
+// The height of the surface (the map under the data and the earth around it), in unscaled scene units. Levels at
+// their own height (see placedByHeight): 0 m, or the lowest of the data where that is below it (pressures above
+// 1013 hPa have a negative ISA altitude). Evenly spaced model levels have no heights: the lowest level.
+function surfaceZ() {
+  const zmin = state.geo?.zmin ?? 0;
+  return state.grid && placedByHeight(state.grid) ? Math.min(0, zmin) : zmin;
+}
+// The map, the ground and the earth laid at the surface, not well below the data as they are built: while walking
+// (and after it), and always for levels at their own height, so a cloud at 500 m is 500 m above the map
+const surfaceLaid = () => layersLifted || (!!state.geo && !!state.grid && placedByHeight(state.grid));
 // On the globe, the height above the ground (scene units) below which the map and the Earth have the fine grid
 // (see walkGrid); from higher up the whole Earth is in view, and they are as they are built
 const GLOBE_GRID_BELOW = 200;
 function walkLayers(on) {
   layersLifted = on && !!state.geo;
+  const laid = surfaceLaid(); // also without walking: for levels at their own height
   const s = globe ? globe.vscale : vscale(), zmin = state.geo?.zmin ?? 0;
-  const level = zmin * s - walkGap(); // of the ground you walk on: the map under the data
-  const height = layersLifted ? Math.max(altitudeOf(camera.position) - level, 0) : 0;
+  const level = surfaceZ() * s - walkGap(); // of the ground you walk on: the map under the data
+  const height = laid ? Math.max(altitudeOf(camera.position) - level, 0) : 0;
   // How far the borders are above the map and the earth below it. Flat: a hair, and the order of drawing does the
   // rest (below). On the globe that order cannot be used (the Earth beyond the horizon would be drawn over the
   // ground nearby), so the depth has to tell them apart: a quarter of the eye height at ground level, and 0.4% of
   // the height from higher up, where the depth is coarser.
-  const apart = globe ? Math.max(0.25 * walkEye(), 0.004 * height) : walkGap();
-  for (const [group, below, to] of [[mapGroup, 0.002, level + (globe ? apart / 2 : walkGap())], [groundGroup, 0.003, level], [earthGroup, 0.006, level - apart]]) {
-    if (!on || !state.geo) {
+  // Flat and not walking the depth tells them apart too, as on the globe: seen from all sides, also from below
+  const byOrder = layersLifted && !globe;
+  const apart = byOrder ? walkGap() : Math.max(0.25 * walkEye(), 0.004 * height);
+  // The grid cells on the ground (between the map under the data and the borders) come along, also on foot; the
+  // cells on the walls stay with the data (see buildGridCells)
+  const cells = gridGroup.children.find((o) => o.userData.ground);
+  for (const [group, below, to] of [[mapGroup, 0.002, level + (byOrder ? walkGap() : apart / 2)], [fogGroup, FOG_BELOW, level + (byOrder ? walkGap() * 0.75 : apart * 0.4)], [cells, 0.0022, level + (byOrder ? walkGap() / 2 : apart / 4)], [groundGroup, 0.003, level], [earthGroup, 0.006, level - apart]]) {
+    if (!group) continue; // no grid cells
+    if (!laid || !state.geo) {
       group.position.set(0, 0, 0);
       group.scale.set(1, 1, 1);
     } else {
@@ -1592,7 +1570,6 @@ function walkLayers(on) {
   // Flat: drawn in this order, the earth without writing its depth: the layers are a hair apart, less than the
   // depth can tell at a distance, so by depth alone the earth would show through the map on it. The borders
   // without a depth test.
-  const byOrder = on && !globe;
   for (const [group, order] of [[earthGroup, -3], [groundGroup, -2], [mapGroup, -1]]) {
     for (const o of group.children) {
       o.renderOrder = byOrder ? order : 0;
@@ -1601,7 +1578,23 @@ function walkLayers(on) {
     }
   }
   // The degree lines of the earth are hidden: they are drawn below the map (on the globe above it)
-  for (const o of earthGroup.children) if (o.isLineSegments) o.visible = !on;
+  // Not walking, with the layers at the surface: on the globe they go to the height of the borders (they are built
+  // well above the earth, which would be above the ground now); flat they are in the earth's plane
+  const linesUp = laid && !layersLifted && !!globe;
+  for (const o of earthGroup.children) {
+    if (!o.isLineSegments) continue;
+    o.visible = !on;
+    if (linesUp) {
+      const built = (zmin - layerSize() * 0.0025) * s, earthBuilt = (zmin - layerSize() * 0.006) * s;
+      const k = ((EARTH_RADIUS + level + apart / 2) / (EARTH_RADIUS + built)) / ((EARTH_RADIUS + level - apart) / (EARTH_RADIUS + earthBuilt));
+      o.scale.setScalar(k);
+      o.position.fromArray(globe.centre).multiplyScalar(1 - k);
+    } else {
+      o.scale.setScalar(1);
+      o.position.set(0, 0, 0);
+    }
+    o.updateMatrixWorld(true);
+  }
   const fine = layersLifted && (!globe || height < GLOBE_GRID_BELOW);
   axisGroup.visible = !fine; // the Earth's axis and its N and S: not from the ground (the labels show through it)
   groundLines.on.value = fine && $('groundGridOn').checked ? groundLines.light : 0;
@@ -1622,7 +1615,7 @@ function walkLayers(on) {
       m.polygonOffsetFactor = on ? 0 : m.userData.offsetFactor;
     }
   }
-  placeKnmiTower(layersLifted);
+  placeKnmiTower(laid);
 }
 // The labels along the box: smaller while flying around by itself (a third: the box is the whole view there, and
 // its labels with it) and while walking (a quarter, and after it while the ground is still laid for it). Every
@@ -1640,10 +1633,12 @@ function sizeLabels() {
 }
 
 // The KNMI tower in De Bilt with its white radar dome, a reference for size while walking: the antenna, in the
-// centre of the dome, about 44 m up, the dome about 7 m across. In metres, KM_SCALE scene units per km as the
-// heights of the scene have, so with its true shape at vertical scale ×1 and its top as high as the data at 44 m;
-// the vertical scale stretches its height only, as it does the data's (its footprint on the map stays KM_SCALE
-// times too wide, whatever the vertical scale). In the scene's own frame, not in dataGroup.
+// centre of the dome, about 44 m up, the dome about 7 m across. In metres, at its true size on the map
+// (KNMI_SCALE scene units per metre: the map's km): its footprint always, and at vertical scale ×1 its height and
+// so its shape too. The vertical scale stretches its height as it does the heights of the data, so its top is
+// always as high as data at 44 m (at ×50 the tower stands 2.2 km of the map tall on its true footprint).
+// In the scene's own frame, not in dataGroup.
+const KNMI_SCALE = 0.001; // scene units per metre
 const KNMI_TOWER = { lon: 5.1783, lat: 52.1017 };
 const KNMI_ROSE_RADIUS = 300; // m, of the compass rose around its foot
 const knmiTower = (() => {
@@ -1663,10 +1658,9 @@ const knmiTower = (() => {
   part(new THREE.SphereGeometry(3.6, 48, 32), dome, 43.6); // the dome around the antenna at 44 m
   // The KNMI buildings around it, low poly from the 3D BAG (see knmibuildings.js): roofs and walls
   group.add(knmiBuildingMesh('roofs', 0x6f5d55), knmiBuildingMesh('walls', 0xd8ccb8));
-  // A line straight up through the tower, as the one through the Earth's axis: 2 km up (in its own metres, which
-  // the vertical scale stretches like the heights of the data)
+  // A line straight up through the tower, as the one through the Earth's axis, to find it from afar: 10 km up
   const line = new THREE.LineSegments(
-    new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0, 0, 0, 2000], 3)),
+    new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0, 0, 0, 10000], 3)),
     new THREE.LineBasicMaterial({ color: 0xb8c8da, transparent: true, opacity: 0.55, fog: false }),
   );
   line.frustumCulled = false;
@@ -1819,7 +1813,7 @@ function groundPointAt(lon, lat, out = new THREE.Vector3()) {
 
 // Shown with KNMI De Bilt (Appearance), always, as a reference for size; placed on the ground as it is while walking
 // or not (walking: whether the layers are lifted to the bottom of the data, see walkLayers)
-function placeKnmiTower(walking = layersLifted) {
+function placeKnmiTower(walking = surfaceLaid()) {
   knmiTower.visible = $('knmiOn').checked && !!state.geo;
   if (!knmiTower.visible) return;
   const s = globe ? globe.vscale : vscale(), placed = knmiTowerPlaced;
@@ -1832,13 +1826,14 @@ function placeKnmiTower(walking = layersLifted) {
   north.addScaledVector(up, -north.dot(up)).normalize();
   east.crossVectors(north, up); // exactly across north and up
   knmiTower.quaternion.setFromRotationMatrix(walkTmp.m.makeBasis(east, north, up));
-  const k = 0.001 * KM_SCALE; // metres → scene units
-  knmiTower.scale.set(k, k, k * s); // the vertical scale stretches the height only (its own z is up)
+  // Metres → scene units: its true size on the map; its height stretched by the vertical scale, as the heights of
+  // the data are, so its top stays as high as data at 44 m
+  knmiTower.scale.set(KNMI_SCALE, KNMI_SCALE, KNMI_SCALE * s);
 }
 
 // Lines on the ground while walking (flat scene), for a sense of distance: every 100 m, 1 km, 10 km and 100 km over
 // the map (the scene's x and y), the wider apart the bolder. Drawn in the shader of the map under the data and of
-// the earth around it, one pixel wide at any distance and faint; each kind fades out where its lines come closer
+// the earth around it, thin (a pixel at the most, at any distance) and blue, unlike the grid cells of the data; each kind fades out where its lines come closer
 // than a few pixels, so towards the horizon the finer ones go first. Under the haze like the ground itself.
 // Appearance → Ground grid switches them off.
 // The higher the eyes, the fewer: each kind is gone when the eyes are higher above the ground than its lines are
@@ -1864,18 +1859,21 @@ function addGroundLines(mat) {
       .replace('#include <common>', /* glsl */ `#include <common>
         uniform float groundLinesOn, groundLinesHeight;
         varying vec2 vGroundXY;
-        // Lines every spacing km: 1 on a line, fading to 0 within a pixel beside it, and where they get dense
+        // Lines every spacing km: 1 on a line, fading to 0 within a pixel of it (thin: a pixel wide at the most), and
+        // where they get dense
         float groundLine(float spacing) {
           vec2 q = vGroundXY / spacing;
           vec2 perPixel = max(fwidth(q), vec2(1e-7)); // spacings per pixel, along x and along y
           vec2 pixels = abs(fract(q - 0.5) - 0.5) / perPixel; // from the nearest line
-          vec2 line = (1.0 - smoothstep(0.5, 1.5, pixels)) * (1.0 - smoothstep(0.08, 0.3, perPixel));
+          vec2 line = (1.0 - smoothstep(0.0, 1.0, pixels)) * (1.0 - smoothstep(0.08, 0.3, perPixel));
           return max(line.x, line.y) * (1.0 - smoothstep(0.35, 1.2, groundLinesHeight / spacing)); // fewer from higher up
         }`)
       .replace('#include <opaque_fragment>', /* glsl */ `#include <opaque_fragment>
         if (groundLinesOn > 0.0) {
-          float lines = max(max(0.05 * groundLine(0.1), 0.08 * groundLine(1.0)), max(0.12 * groundLine(10.0), 0.17 * groundLine(100.0))); // faint
-          gl_FragColor.rgb = mix(gl_FragColor.rgb, vec3(groundLinesOn), lines);
+          // Blue, so they are told apart from the grid cells of the data (grey, see buildGridCells); thin lines need
+          // more of their colour to show
+          float lines = max(max(0.22 * groundLine(0.1), 0.32 * groundLine(1.0)), max(0.44 * groundLine(10.0), 0.58 * groundLine(100.0)));
+          gl_FragColor.rgb = mix(gl_FragColor.rgb, vec3(0.25, 0.6, 1.0) * groundLinesOn, lines);
         }`);
   };
   mat.needsUpdate = true;
@@ -1983,14 +1981,14 @@ function walkGrid(mesh, on, height = 0) {
 // data everywhere; otherwise that, or outside the data area the earth around it, where they are normally drawn
 function groundUnder(p) {
   const s = globe ? globe.vscale : vscale(), { zmin, px, py } = state.geo;
-  if (layersLifted) return zmin * s - walkGap();
+  if (surfaceLaid()) return surfaceZ() * s - walkGap();
   const [x, y] = flatXY(p);
   const inside = x >= px[0] && x <= px.at(-1) && y >= py[0] && y <= py.at(-1);
   return (zmin - layerSize() * (inside ? 0.003 : 0.006)) * s;
 }
-// The lowest the camera goes above the ground with the mouse (orbiting, flying around): a person's 1.7 m, stretched
-// like the walker. Without it the camera goes through the ground, flat or into the Earth on the globe.
-const groundClearance = () => 0.0017 * walkStretch();
+// The lowest the camera goes above the ground with the mouse (orbiting, flying around): a person's 1.7 m. Without
+// it the camera goes through the ground, flat or into the Earth on the globe.
+const groundClearance = () => 0.0017;
 function keepAboveGround() {
   if (!state.geo || !state.grid) return;
   const lowest = groundUnder(camera.position) + groundClearance();
@@ -2032,12 +2030,12 @@ function levelHeading() {
   walk.fwd.normalize();
 }
 
-// Where walking starts: south of the KNMI tower, WALK.startSouth metres in the tower's own (KM_SCALE) metres: the
+// Where walking starts: south of the KNMI tower, WALK.startSouth metres in the tower's own metres: the
 // main building, which reaches 180 m south of the tower, is ahead, as wide as from 350 m away
 function walkLandingPoint() {
   placeKnmiTower(true);
   const south = walkTmp.p.set(0, -1, 0).applyQuaternion(knmiTower.quaternion); // the tower's own y is north
-  const to = knmiTower.position.clone().addScaledVector(south, WALK.startSouth * 0.001 * KM_SCALE);
+  const to = knmiTower.position.clone().addScaledVector(south, WALK.startSouth * KNMI_SCALE);
   return setAltitude(to, groundUnder(to));
 }
 
@@ -2082,9 +2080,12 @@ function stopWalk() {
 }
 
 // One step of walking; true while the view changes
+let surfaceWasLaid = false;
 function walkStep(dt) {
   if (!state.geo) return false;
   if (walk.active || layersLifted) walkLayers(true); // also after walking, while flying on over the same ground
+  else if (surfaceLaid() || surfaceWasLaid) walkLayers(false); // levels at their own height: the surface under them
+  surfaceWasLaid = surfaceLaid(); // (once more after it, to put the layers back)
   if (!walk.active) return false;
   const p = walkTmp.p;
   const L = walk.landing;
@@ -2103,11 +2104,18 @@ function walkStep(dt) {
     return true;
   }
   const k = (code) => (flyKeys.has(code) ? 1 : 0);
-  // km/h → km/s, stretched like the walker: the pace as it feels, the ground covered is walkStretch() times as much
-  const pace = (Number($('vcWalkSpeed').value) / 3600) * (k('ShiftLeft') || k('ShiftRight') ? WALK.run : 1) * walkStretch();
-  const f = 1 - Math.exp(-WALK.response * dt);
   // With the mouse button held the mouse turns and looks (see mouseLook), so the arrow keys walk and strafe like W, A, S and D
   const arrows = mouseLook() ? 1 : 0, clamp1 = (v) => Math.max(-1, Math.min(1, v));
+  const shift = k('ShiftLeft') || k('ShiftRight');
+  // Space raises your eyes and Shift lowers them, as they take the camera up and down while orbiting (see
+  // orbitLift): by a part of their height per second, while held. Shift only while no key walks: with one it is
+  // the pace.
+  const walkKeys = k('KeyW') || k('KeyS') || k('KeyA') || k('KeyD') || (arrows && (k('ArrowUp') || k('ArrowDown') || k('ArrowLeft') || k('ArrowRight')));
+  const lift = k('Space') - (shift && !walkKeys ? 1 : 0);
+  if (lift) setWalkEye(eyeKm() * Math.exp(lift * ORBIT_LIFT * dt));
+  // km/h → km/s over the map
+  const pace = (Number($('vcWalkSpeed').value) / 3600) * (shift ? WALK.run : 1);
+  const f = 1 - Math.exp(-WALK.response * dt);
   walk.pace += (clamp1(k('KeyW') - k('KeyS') + arrows * (k('ArrowUp') - k('ArrowDown'))) * pace - walk.pace) * f;
   walk.side += (clamp1(k('KeyD') - k('KeyA') + arrows * (k('ArrowRight') - k('ArrowLeft'))) * pace - walk.side) * f;
   walk.turn += ((1 - arrows) * (k('ArrowLeft') - k('ArrowRight')) * WALK.turnRate - walk.turn) * f;
@@ -2205,10 +2213,10 @@ document.addEventListener('pointerlockchange', () => {
 // The key help at the bottom of the view: for flying, or for walking
 const FLY_HINT = $('keysHint').innerHTML;
 const WALK_HINT = 'Walk: <kbd>W</kbd><kbd>S</kbd> forward/back · <kbd>A</kbd><kbd>D</kbd> strafe · <kbd>←</kbd><kbd>→</kbd> turn · ' +
-  '<kbd>↑</kbd><kbd>↓</kbd> look up/down · <kbd>R</kbd> look ahead · <kbd>Shift</kbd> 3× pace · <kbd>Space</kbd> stop · ' +
+  '<kbd>↑</kbd><kbd>↓</kbd> look up/down · <kbd>R</kbd> look ahead · <kbd>Shift</kbd> 3× pace, standing still: lower · <kbd>Space</kbd> stop, held: higher · ' +
   '<kbd>Esc</kbd> stop walking · hold the mouse button: look around · right drag: drag the scene';
 const WALK_MOUSE_HINT = 'Walk, mouse button held: move the mouse to look around · <kbd>W</kbd><kbd>S</kbd> or <kbd>↑</kbd><kbd>↓</kbd> forward/back · ' +
-  '<kbd>A</kbd><kbd>D</kbd> or <kbd>←</kbd><kbd>→</kbd> strafe · <kbd>Shift</kbd> 3× pace · <kbd>Space</kbd> stop';
+  '<kbd>A</kbd><kbd>D</kbd> or <kbd>←</kbd><kbd>→</kbd> strafe · <kbd>Shift</kbd> 3× pace, standing still: lower · <kbd>Space</kbd> stop, held: higher';
 const LOOK_HINT = 'Look around: drag to look · right drag: move · wheel: forward/back · <kbd>Shift</kbd> down to the ground · ' +
   '<kbd>Space</kbd> up · <kbd>W</kbd><kbd>S</kbd> and the arrow keys: fly';
 const ORBIT_HINT = 'Orbit: drag to turn · wheel: zoom · <kbd>Shift</kbd> down to the ground · <kbd>Space</kbd> up · ' +
@@ -2240,16 +2248,16 @@ function updateFlightInfo(now) {
   }
   if (walk.active) {
     const heading = viewBearing(); // against true north, as the compass
-    const kmh = Math.hypot(walk.pace, walk.side) * 3600, felt = kmh / walkStretch(); // over the map, and as it feels
-    const above = (altitudeOf(p) - groundUnder(p)) / (KM_SCALE * (globe ? globe.vscale : vscale())); // km
+    const kmh = Math.hypot(walk.pace, walk.side) * 3600; // over the map
+    const above = altitudeOf(p) - groundUnder(p); // km, of the walker: not stretched by the vertical scale
     el.innerHTML = `${fmt(Math.abs(lat), 3)}°${lat >= 0 ? 'N' : 'S'} ${fmt(Math.abs(lon), 3)}°${lon >= 0 ? 'E' : 'W'}` +
       `${walk.landing || Math.abs(above - eyeKm()) > eyeKm() * 0.2 ? ` · ${above >= 1 ? `${fmt(above, 1)} km` : `${fmt(above * 1000, 0)} m`} up` : ' · on foot'}<br>` +
-      `<b>${fmtPace(felt)}</b>${kmh > 0 ? ` (${fmtPace(kmh)} over the map)` : ''}${walk.pace < 0 ? ' backwards' : ''} · heading ${fmt(heading, 0)}°<br>` +
+      `<b>${fmtPace(kmh)}</b>${walk.pace < 0 ? ' backwards' : ''} · heading ${fmt(heading, 0)}°<br>` +
       `looking ${fmt(Math.abs(THREE.MathUtils.radToDeg(walk.pitch)), 0)}° ${walk.pitch >= 0 ? 'up' : 'down'}`;
     return;
   }
   let height;
-  if (g.vkind === 'pressure' || g.vkind === 'height' || (g.vmode === 'pressure' && g.data[g.pressureParam])) height = `${fmt(z / KM_SCALE, 2)} km`;
+  if (placedByHeight(g)) height = `${fmt(z / KM_SCALE, 2)} km`;
   else {
     // Level index from the height; levels are evenly spaced in the scene, extrapolated above and below the box
     const f = (g.nz - 1) - z / Math.max(levelSpacing, 1e-9);
@@ -2441,7 +2449,7 @@ function hudSpeed(now) {
   const dt = (now - m.t) / 1000;
   if (dt >= 0.25) {
     const [x0, y0] = flatXY(m.p), [x1, y1] = flatXY(p);
-    const kmh = (Math.hypot(x1 - x0, y1 - y0) / dt) * 3600 / (walk.active ? walkStretch() : 1);
+    const kmh = (Math.hypot(x1 - x0, y1 - y0) / dt) * 3600;
     m.kmh = kmh < 1e-3 ? 0 : 0.5 * (m.kmh + kmh); // a little smoothed; standing still at once
     m.p.copy(p);
     m.t = now;
@@ -2454,9 +2462,9 @@ function updateLedFlight(now, top) {
   const speed = kmh < 9999.5
     ? [kmh < 10 && kmh > 0 ? kmh.toFixed(1) : String(Math.round(kmh)), 'km/h']
     : [kmh / 3600 < 100 ? (kmh / 3600).toFixed(1) : String(Math.round(kmh / 3600)), 'km/s'];
-  // In the scale of the scene's heights (KM_SCALE units per km, times the vertical scale), as the walker's eyes and
-  // the KNMI tower are
-  const km = Math.max(altitudeOf(p) - groundUnder(p), 0) / (KM_SCALE * (globe ? globe.vscale : vscale()));
+  // In the scale of the data's heights (the vertical scale stretches them), so next to a cloud at 3 km it reads
+  // 3 km; on foot your own height, which the vertical scale does not stretch
+  const km = Math.max(altitudeOf(p) - groundUnder(p), 0) / (walk.active ? 1 : heightStretch());
   const height = km < 0.9995 ? [String(Math.round(km * 1000)), 'm'] : [km < 10 ? km.toFixed(2) : km < 100 ? km.toFixed(1) : String(Math.round(km)), 'km'];
   // Left of the compass, its right end beside it; where there is no room there, under it (under the clock when
   // that is there too)
@@ -2822,11 +2830,311 @@ function updateFps(now) {
   Object.assign(s, { frames: 0, since: now, worst: 0, js: 0 });
 }
 
-renderer.setAnimationLoop((now) => {
+// ---------------------------------------------------------------- fog and mist
+// Visibility → from the model: fog and mist as the model has them, from its visibility at 2 m (see fog.js), a field
+// of the collection with the near-surface fields beside the open one, asked per time on the grid of the data: one
+// small request (a level, a parameter), for the shown time and the next.
+// Two things follow from it. Around the camera: the visibility of the haze (see updateHaze) is the model's where the
+// camera is, while it is low (in the fog: fully below FOG.inside km above the ground, not at all above FOG.above km,
+// from where the haze of the whole view would hide what is clear elsewhere). On the ground: a white layer, as
+// opaque as the fog hides the ground (see fogOpacity), so fog and mist show from above. Between two times both
+// follow the shown moment.
+const FOG = { clear: 150, inside: 0.15, above: 0.6, lowest: 0.03 }; // km
+const FOG_BELOW = 0.0021; // built that part of the area's size below the data, between the grid cells and the borders
+const fogDay = new THREE.Color(0xf2f5f8);
+
+// What is known of the collection with the visibility beside the open one: { param, z, instances } or false
+async function fogAbout(url) {
+  try {
+    const [collection, list] = await Promise.all([fetchJSON(url, { retries: 0 }), fetchJSON(`${url}/instances`, { retries: 0 }).then((j) => j.instances || [], () => [])]);
+    const param = visibilityParamOf(collection);
+    if (!param) return false;
+    return { param, z: Number(collection.extent?.vertical?.values?.[0] ?? 2), instances: list.map((i) => i.id) };
+  } catch {
+    return false;
+  }
+}
+// The request of the visibility on the grid of g at a time, and what it is kept under
+function fogRequest(g, time) {
+  const about = fog.about, nx = g.nx, ny = g.ny;
+  const dx = (g.lons[nx - 1] - g.lons[0]) / Math.max(nx - 1, 1) / 2, dy = (g.lats[ny - 1] - g.lats[0]) / Math.max(ny - 1, 1) / 2;
+  const opts = {
+    collectionUrl: fog.url, datetime: time, params: [about.param], levels: [about.z], allLevels: [about.z], levelsPerRequest: 1, stride: 1,
+    // The run of the data, or the newest the collection has (the near-surface fields can come a run later)
+    instance: about.instances.includes(g.instance) ? g.instance : about.instances[0] ?? '',
+    bbox: [g.lons[0] - dx, g.lats[0] - dy, g.lons[nx - 1] + dx, g.lats[ny - 1] + dy].map((v) => +v.toFixed(6)),
+    crs: g.crs || undefined, resolution: [nx, ny],
+  };
+  return { opts, key: JSON.stringify([opts.collectionUrl, opts.instance, time, opts.bbox, opts.crs, opts.resolution]) };
+}
+// The field of a time: there, or asked for (undefined meanwhile; null when the model has none for it)
+function fogField(g, time) {
+  const { opts, key } = fogRequest(g, time);
+  const have = fog.fields.get(key);
+  if (have !== undefined && !(have?.failed && Date.now() - have.failed > 60000)) return have?.failed ? null : have;
+  fog.fields.set(key, { failed: Infinity }); // being loaded: not asked again
+  loadCube(opts).then(
+    (grid) => visibilityField(grid, fog.about.param),
+    (e) => { console.warn(e); return { failed: Date.now() }; }, // asked again in a minute
+  ).then((field) => {
+    fog.fields.set(key, field);
+    for (const old of [...fog.fields.keys()].slice(0, Math.max(0, fog.fields.size - 80))) fog.fields.delete(old); // the oldest go
+    requestRender();
+  });
+  return undefined;
+}
+// The two fields around the shown moment and how far it is from the first to the second, or null
+function fogNow() {
+  const g = state.grid, about = fog.about;
+  if (!g || !about) return null;
+  const { ms, iso } = timelineTimes(), moment = skyTime();
+  let i = iso.indexOf(g.datetime);
+  if (i < 0) return null;
+  while (i > 0 && ms[i] > moment) i--;
+  while (i < ms.length - 2 && ms[i + 1] <= moment) i++;
+  const next = i + 1 < ms.length && moment > ms[i] ? i + 1 : -1;
+  const a = fogField(g, iso[i]), b = next >= 0 ? fogField(g, iso[next]) : null;
+  if (anim.playing && i + 2 < ms.length) fogField(g, iso[i + 2]); // the one after it, while animating
+  if (!a) return null;
+  return { a, b: b || null, f: b ? THREE.MathUtils.clamp((moment - ms[i]) / (ms[next] - ms[i]), 0, 1) : 0 };
+}
+// The model's visibility (m) at grid coordinates (as the data's lons and lats), at the shown moment; NaN: not known
+function fogVisibilityAt(x, y) {
+  const now = fogNow();
+  if (!now) return NaN;
+  const a = visibilityAt(now.a, x, y), b = now.b ? visibilityAt(now.b, x, y) : NaN;
+  return b === b && a === a ? Math.exp(Math.log(a) + (Math.log(b) - Math.log(a)) * now.f) : a;
+}
+// The airfields within the field, as dots on the ground: the large airports larger than the medium ones, light
+// where the air is clear, yellow where the model has mist on them (a visibility below MIST_M at the shown moment)
+// and red where it has fog (below FOG_M).
+// Hovering one names it, with its visibility. The list is fetched once, when fog and mist are first shown.
+// The colours of fog and mist on the map, as they show (the legend in the view is made from the same)
+const FOG_LOOK = { mistLine: 0xffe07a, fogLine: 0xff7a33, airfield: 0xc7ebff, airfieldMist: 0xffd633, airfieldFog: 0xff2a1f };
+const fogColour = Object.fromEntries(Object.entries(FOG_LOOK).map(([name, hex]) => [name, new THREE.Color(hex)])); // as the shaders count
+const AIRFIELD = { px: [6, 9], near: 10 };
+// The legend at the right of the view, while fog and mist are shown
+{
+  const css = (hex) => `#${hex.toString(16).padStart(6, '0')}`;
+  $('fogLegend').innerHTML = `
+    <div><i class="layer"></i>mist … fog</div>
+    <div><i class="line" style="border-color:${css(FOG_LOOK.mistLine)}"></i>mist: visibility 5 km</div>
+    <div><i class="line" style="border-color:${css(FOG_LOOK.fogLine)}"></i>fog: visibility 1 km</div>
+    <div><i class="dot" style="background:${css(FOG_LOOK.airfield)}"></i>airfield</div>
+    <div><i class="dot" style="background:${css(FOG_LOOK.airfieldMist)}"></i>airfield in mist</div>
+    <div><i class="dot" style="background:${css(FOG_LOOK.airfieldFog)}"></i>airfield in fog</div>`;
+}
+const airfields = { all: null, shown: [], points: [] };
+let airfieldDot = null;
+function airfieldDotTexture() {
+  if (airfieldDot) return airfieldDot;
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  const ctx = c.getContext('2d');
+  ctx.beginPath();
+  ctx.arc(32, 32, 30, 0, 2 * Math.PI);
+  ctx.fillStyle = '#10161c'; // a dark rim, so the dot stands out on the map and on the fog
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(32, 32, 21, 0, 2 * Math.PI);
+  ctx.fillStyle = '#ffffff'; // takes the colour of the airfield
+  ctx.fill();
+  airfieldDot = new THREE.CanvasTexture(c);
+  airfieldDot.colorSpace = THREE.SRGBColorSpace;
+  return airfieldDot;
+}
+function buildAirfields(field, z) {
+  airfields.shown = [];
+  airfields.points = [];
+  if (airfields.all === null) {
+    airfields.all = false; // being fetched
+    fetchJSON(AIRFIELDS_URL, { retries: 0 }).then((list) => {
+      airfields.all = list;
+      fog.built = null; // the layer is made again, with them
+      requestRender();
+    }, (e) => console.warn(e));
+  }
+  if (!airfields.all) return;
+  const g = state.grid, { lon0, lat0, kx, ky } = state.geo, out = [];
+  for (const large of [0, 1]) {
+    const pos = [], these = [];
+    for (const [lon, lat, isLarge, code, name] of airfields.all) {
+      if (isLarge !== large) continue;
+      const [gx, gy] = g.proj ? g.proj.toRot(lon, lat) : [lon, lat]; // grid coordinates
+      if (!(gx >= field.lons[0] && gx <= field.lons.at(-1) && gy >= field.lats[0] && gy <= field.lats.at(-1))) continue;
+      const x = (gx - lon0) * kx, y = (gy - lat0) * ky;
+      if (globe) globe.place(x, y, z, out);
+      else { out[0] = x; out[1] = y; out[2] = z; }
+      pos.push(out[0], out[1], out[2]);
+      these.push({ gx, gy, lon, lat, code, name, m: NaN });
+    }
+    if (!these.length) continue;
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    geom.setAttribute('color', new THREE.Float32BufferAttribute(new Float32Array(pos.length), 3));
+    const points = new THREE.Points(geom, new THREE.PointsMaterial({
+      size: AIRFIELD.px[large], sizeAttenuation: false, vertexColors: true, map: airfieldDotTexture(), alphaTest: 0.4, transparent: true, depthWrite: false, fog: false,
+    }));
+    points.renderOrder = 2 + large; // the large ones over the others
+    points.layers.set(OVER_VOLUMES); // drawn at the end, over the clouds (see drawOverVolumes)
+    points.userData.airfields = these;
+    fogGroup.add(points);
+    airfields.points.push(points);
+    airfields.shown.push(...these);
+  }
+}
+// Their colours, by the model's visibility on them at the shown moment
+function colourAirfields() {
+  for (const points of airfields.points) {
+    const colour = points.geometry.getAttribute('color');
+    points.userData.airfields.forEach((a, n) => {
+      a.m = fogVisibilityAt(a.gx, a.gy);
+      const c = a.m < FOG_M ? fogColour.airfieldFog : a.m < MIST_M ? fogColour.airfieldMist : fogColour.airfield;
+      colour.setXYZ(n, c.r, c.g, c.b);
+    });
+    colour.needsUpdate = true;
+  }
+}
+// The airfield under the mouse (within AIRFIELD.near pixels of its dot, the nearest), or null
+const airfieldTmp = { p: new THREE.Vector3(), c: new THREE.Vector3() };
+function airfieldUnderPointer() {
+  if (!fogGroup.visible) return null;
+  const { p, c } = airfieldTmp, w = canvas.clientWidth / 2, h = canvas.clientHeight / 2;
+  let best = null, bestPx = AIRFIELD.near;
+  for (const points of airfields.points) {
+    const pos = points.geometry.getAttribute('position');
+    points.userData.airfields.forEach((a, n) => {
+      p.fromBufferAttribute(pos, n).applyMatrix4(points.matrixWorld);
+      // On the globe: not those beyond the horizon (the Earth is in front of them)
+      if (globe && c.fromArray(globe.centre).sub(p).dot(camera.position.clone().sub(p)) > 0) return;
+      p.project(camera);
+      if (p.z > 1 || p.z < -1) return;
+      const px = Math.hypot((p.x - pointer.x) * w, (p.y - pointer.y) * h);
+      if (px < bestPx) { bestPx = px; best = a; }
+    });
+  }
+  return best;
+}
+// What the mouse is over on the ground while fog and mist are shown: the lines of the read-out, or null
+function fogUnderPointer() {
+  if (!fogOn() || !fogGroup.visible || !fog.mesh) return null;
+  const visibility = (m) => (m === m ? `visibility ${visibilityText(m)}${m < 15000 ? ` (${visibilityName(m)})` : ''}` : 'visibility not known');
+  const a = airfieldUnderPointer();
+  if (a) return [`<b>${a.code}</b> ${a.name}`, visibility(a.m), `${fmt(a.lon, 3)}°E ${fmt(a.lat, 3)}°N`];
+  raycaster.setFromCamera(pointer, camera);
+  const hit = raycaster.intersectObject(fog.mesh, false)[0];
+  if (!hit) return null;
+  const g = state.grid, { lon0, lat0, kx, ky } = state.geo, q = hit.point;
+  const [fx, fy] = globe ? (({ x, y }) => [x, y])(globe.unplace(q.x, q.y, q.z)) : [q.x, q.y];
+  const gx = lon0 + fx / kx, gy = lat0 + fy / ky;
+  const [lon, lat] = g.proj ? g.proj.toGeo(gx, gy) : [gx, gy];
+  const m = fogVisibilityAt(gx, gy);
+  return m === m ? [`<b>${visibility(m)}</b> at the ground`, `${fmt(lon, 3)}°E ${fmt(lat, 3)}°N`] : null;
+}
+function hideFog() {
+  fogGroup.visible = false;
+  $('fogLegend').hidden = true;
+  fog.km = 0;
+}
+// Every frame: the model's visibility at the camera (for the haze), and the layer on the ground
+function updateFog() {
+  if (!fogOn() || !state.grid || !state.geo) { hideFog(); return; }
+  fog.km = FOG.clear; // until the model says otherwise
+  // The collection with the visibility, beside the open one
+  const url = surfaceCollectionUrl(state.collectionUrl);
+  if (url !== fog.url) {
+    Object.assign(fog, { url, about: null });
+    fog.fields.clear();
+    if (url) fogAbout(url).then((about) => { if (fog.url === url) { fog.about = about; requestRender(); } });
+    else fog.about = false;
+  }
+  if (!fog.about) {
+    fogGroup.visible = false; $('fogLegend').hidden = true;
+    if (fog.about === false && fog.told !== state.collectionUrl) {
+      fog.told = state.collectionUrl;
+      setStatus(`No fog and mist: this model's visibility was not found${url ? ` (${url})` : ' (no collection of near-surface fields beside this one)'}`, true);
+    }
+    return;
+  }
+  const now = fogNow();
+  if (!now) { fogGroup.visible = false; $('fogLegend').hidden = true; return; }
+  // Around the camera: the model's visibility there while the camera is low, the clear air's from higher up
+  const g = state.grid, { lon0, lat0, kx, ky } = state.geo, p = camera.position;
+  const [fx, fy] = globe ? (({ x, y }) => [x, y])(globe.unplace(p.x, p.y, p.z)) : [p.x, p.y];
+  const m = fogVisibilityAt(lon0 + fx / kx, lat0 + fy / ky);
+  if (m === m) {
+    const eye = Math.max((altitudeOf(p) - groundUnder(p)) / heightStretch(), 0);
+    const inFog = 1 - THREE.MathUtils.smoothstep(eye, FOG.inside, FOG.above);
+    // The model stops at 50 km: from 30 km on the air counts as ever clearer, up to the clear air's
+    const km = m / 1000, model = km < 30 ? km : 30 + (FOG.clear - 30) * Math.min(1, (km - 30) / 20);
+    fog.km = Math.max(FOG.lowest, Math.exp(Math.log(FOG.clear) + (Math.log(model) - Math.log(FOG.clear)) * inFog));
+  }
+  // On the ground: a layer over the area of the field, its picture that of the shown moment
+  const { a, b, f } = now, built = [state.geo, globe, a.nx, a.ny, a.lons[0], a.lons.at(-1), a.lats[0], a.lats.at(-1)];
+  if (!fog.built || built.some((v, n) => v !== fog.built[n])) {
+    fog.built = built;
+    disposeChildren(fogGroup);
+    fog.tex?.dispose();
+    fog.tex = new THREE.DataTexture(new Uint8Array(a.nx * a.ny * 4), a.nx, a.ny, THREE.RGBAFormat);
+    fog.tex.magFilter = fog.tex.minFilter = THREE.LinearFilter;
+    fog.tex.colorSpace = THREE.SRGBColorSpace;
+    // From the first to the last point of the field: half a point in from the edges of its picture
+    fog.tex.offset.set(0.5 / a.nx, 0.5 / a.ny);
+    fog.tex.repeat.set(1 - 1 / a.nx, 1 - 1 / a.ny);
+    const x0 = (a.lons[0] - lon0) * kx, x1 = (a.lons.at(-1) - lon0) * kx, y0 = (a.lats[0] - lat0) * ky, y1 = (a.lats.at(-1) - lat0) * ky;
+    const z = state.geo.zmin - layerSize() * FOG_BELOW, cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+    const plane = globe ? new THREE.PlaneGeometry(x1 - x0, y1 - y0, 96, 96) : new THREE.PlaneGeometry(x1 - x0, y1 - y0);
+    const pos = plane.attributes.position, out = [];
+    for (let n = 0; n < pos.count; n++) {
+      if (globe) globe.place(cx + pos.getX(n), cy + pos.getY(n), z, out);
+      else { out[0] = cx + pos.getX(n); out[1] = cy + pos.getY(n); out[2] = z; }
+      pos.setXYZ(n, out[0], out[1], out[2]);
+    }
+    plane.computeBoundingSphere();
+    const mat = new THREE.MeshBasicMaterial({ map: fog.tex, transparent: true, depthWrite: false, side: THREE.DoubleSide });
+    // A line on the ground around the mist (where the visibility is MIST_M) and another around the fog within it
+    // (FOG_M): where the layer hides that much, a pixel and a half wide at any distance, in colours of their own
+    // (not the layer's, which follows the light)
+    mat.onBeforeCompile = (shader) => {
+      shader.fragmentShader = shader.fragmentShader.replace('#include <map_fragment>', /* glsl */ `#include <map_fragment>
+        #ifdef USE_MAP
+          float fogHides = texture2D(map, vMapUv).a;
+          float fogPerPixel = max(fwidth(fogHides), 1e-5);
+          float mistLine = 1.0 - smoothstep(0.75, 1.75, abs(fogHides - ${MIST_HIDES.toFixed(4)}) / fogPerPixel);
+          float fogLine = 1.0 - smoothstep(0.75, 1.75, abs(fogHides - ${FOG_HIDES.toFixed(4)}) / fogPerPixel);
+          vec3 fogLineColour = mix(vec3(${fogColour.mistLine.toArray().map((v) => v.toFixed(4)).join(', ')}), vec3(${fogColour.fogLine.toArray().map((v) => v.toFixed(4)).join(', ')}), step(mistLine, fogLine)); // mist: yellow, fog: orange
+          float fogLines = max(mistLine, fogLine);
+          diffuseColor.rgb = mix(diffuseColor.rgb, fogLineColour, fogLines);
+          diffuseColor.a = max(diffuseColor.a, 0.95 * fogLines);
+        #endif`);
+    };
+    fog.mesh = new THREE.Mesh(plane, mat);
+    fog.mesh.renderOrder = 1; // before the volumes
+    fogGroup.add(fog.mesh);
+    fog.shownA = null; // its picture is still to be made
+    buildAirfields(a, z);
+  }
+  const step = b ? Math.round(f * 100) : 0; // a hundred pictures from the one time to the next
+  if (a !== fog.shownA || b !== fog.shownB || step !== fog.shownStep) {
+    Object.assign(fog, { shownA: a, shownB: b, shownStep: step });
+    fogPicture(fog.tex.image.data, a, b, f);
+    fog.tex.needsUpdate = true;
+    colourAirfields();
+  }
+  // In the light of the time, as the haze is: white by day, dim at night
+  if (realLight.on) fog.mesh.material.color.copy(realLight.haze).lerp(fogDay, 0.35);
+  else fog.mesh.material.color.copy(HAZE_NIGHT).lerp(fogDay, sunState.dir ? skyDomeMaterial.uniforms.daylight.value : 1);
+  fogGroup.visible = true;
+  $('fogLegend').hidden = false;
+}
+
+// One frame of the view at the time now of the app's clock (see appNow). movieDt: for a frame of a movie, the time
+// since the frame before it in seconds (the real time otherwise); a movie frame is always drawn, with all its pixels.
+function drawFrame(now, movieDt = null) {
   const frameStart = performance.now(), wasDrawing = fpsStats.drawing;
   fpsStats.drawing = false; // until this frame is drawn
   updateFps(frameStart);
-  const dt = Math.min(flyClock.getDelta(), 0.1); // capped, so a stalled frame does not jump far
+  const dt = movieDt ?? Math.min(flyClock.getDelta(), 0.1); // capped, so a stalled frame does not jump far
   fly(dt);
   const walking = walkStep(dt);
   const touring = updateTour(dt);
@@ -2841,9 +3149,9 @@ renderer.setAnimationLoop((now) => {
   streamlines.update(dt);
   const skyMoving = advanceSkyClock(now);
   const flying = flight.active && (flyKeys.size > 0 || flightMoving());
-  if (cameraMoved || touring || flying || walking) movingFrame(now);
+  if (movieDt != null) { /* the pixels of the movie, see recordMovie */ } else if (cameraMoved || touring || flying || walking) movingFrame(now);
   else stillFrame();
-  if (!(cameraMoved || touring || flying || walking || skyMoving || streamlines.object.visible || pickPending || renderFrames > 0)) {
+  if (movieDt == null && !(cameraMoved || touring || flying || walking || skyMoving || streamlines.object.visible || pickPending || renderFrames > 0)) {
     smoothIdle();
     return;
   }
@@ -2852,6 +3160,7 @@ renderer.setAnimationLoop((now) => {
   else fitFlatNear();
   sizeLabels();
   updateRealLight(); // before the haze and the sky, which take their colours from it
+  updateFog(); // the model's visibility where the camera is, before the haze that follows it
   updateHaze(); // before the sky, which is seen through it
   updateSkyObjects();
   if (state.volume && volumeGroup.visible) updateVolumeCamera(state.volume.mesh, camera);
@@ -2864,7 +3173,145 @@ renderer.setAnimationLoop((now) => {
   keepShaderPrograms();
   updatePlayhead();
   countFrame(frameStart, performance.now(), wasDrawing);
+}
+renderer.setAnimationLoop(() => {
+  if (!movie.active) drawFrame(appNow()); // a movie draws its own frames
 });
+
+// ---------------------------------------------------------------- movie
+// Record movie (Movie in the panel): what the view shows from now on (flying around, the animation over time, your
+// own flying) as an MP4, frame by frame. The app's clock goes a frame of the movie at a time (see appNow), and
+// every frame is drawn with all its pixels, however long that takes, and only once the data it needs is there: so
+// the movie is smooth where the view is not. A minute of movie is a minute of the view at its usual speed.
+// Size: the view's pixels, or the view at another number of pixels high (the renderer's pixel ratio; the page
+// keeps its layout). The clock, the compass, the speed and height and the minimap are laid over the frame from
+// their own canvases, with the background they have in the page; the texts of the page are not in the movie.
+const even = (v) => Math.max(2, Math.floor(v / 2) * 2);
+const moviePixelRatio = () => {
+  const high = Number($('movieSize').value); // pixels high, or NaN: as the view
+  return high ? high / Math.max($('view').clientHeight, 1) : Math.min(window.devicePixelRatio, 2);
+};
+function movieSizeInfo() {
+  const view = $('view'), ratio = moviePixelRatio();
+  const frames = Number($('movieLength').value) * Number($('movieFps').value);
+  $('movieInfo').textContent = `${even(view.clientWidth * ratio)}×${even(view.clientHeight * ratio)} pixels, ${frames.toLocaleString()} frames`;
+}
+for (const id of ['movieSize', 'movieLength', 'movieFps']) $(id).addEventListener('change', movieSizeInfo);
+new ResizeObserver(() => { if (!movie.active) movieSizeInfo(); }).observe($('view'));
+
+// The frame as the movie has it: the view, and over it the instruments that are shown
+const MOVIE_OVERLAYS = ['minimap', 'compass', 'ledClock', 'ledFlight'];
+function composeMovieFrame(ctx, width, height, overlays) {
+  ctx.drawImage(canvas, 0, 0, width, height, 0, 0, width, height);
+  if (!overlays) return;
+  const view = canvas.getBoundingClientRect(), k = canvas.width / Math.max(view.width, 1);
+  for (const id of MOVIE_OVERLAYS) {
+    const el = $(id), r = el.getBoundingClientRect();
+    if (!el.width || !el.height || !r.width || !r.height) continue; // not shown
+    // Its background in the page: its own, or that of the box it is in (the minimap)
+    for (const boxEl of [el, el.parentElement]) {
+      const style = getComputedStyle(boxEl), b = boxEl.getBoundingClientRect();
+      if (boxEl === canvas.parentElement || !/\d/.test(style.backgroundColor) || /^rgba\(.*, 0\)$/.test(style.backgroundColor)) continue;
+      ctx.fillStyle = style.backgroundColor;
+      ctx.beginPath();
+      ctx.roundRect((b.left - view.left) * k, (b.top - view.top) * k, b.width * k, b.height * k, (parseFloat(style.borderTopLeftRadius) || 0) * k);
+      ctx.fill();
+      break;
+    }
+    ctx.drawImage(el, (r.left - view.left) * k, (r.top - view.top) * k, r.width * k, r.height * k);
+  }
+}
+
+const realSleep = (ms) => new Promise((res) => setTimeout(res, ms));
+const fmtDuration = (sec) => (sec >= 90 ? `${Math.round(sec / 60)} min` : `${Math.max(1, Math.round(sec))} s`);
+async function recordMovie() {
+  if (movie.active || !state.geo) return;
+  const fps = Number($('movieFps').value), total = Math.round(Number($('movieLength').value) * fps);
+  const info = (text, isError = false) => { $('movieInfo').textContent = text; $('movieInfo').classList.toggle('error', isError); };
+  let encoder = null, width = 0, height = 0, frames = 0, blob = null;
+  const started = performance.now();
+  $('movieRecord').textContent = 'Stop and save';
+  $('movieCancel').disabled = false;
+  try {
+    // The view at the pixels of the movie (Smooth and Faster while moving are not used: see drawFrame, drawView)
+    setRenderScale(1);
+    renderer.setPixelRatio(moviePixelRatio());
+    width = even(canvas.width);
+    height = even(canvas.height);
+    info(`Starting a movie of ${width}×${height} pixels…`);
+    const { createMovieEncoder } = await import('./movie.js');
+    encoder = await createMovieEncoder({ width, height, fps });
+    const out = document.createElement('canvas');
+    out.width = width;
+    out.height = height;
+    const ctx = out.getContext('2d', { alpha: false });
+    const overlays = $('movieHud').checked;
+    movie.now = appNow();
+    movie.stop = null;
+    movie.active = true;
+    let shown = 0;
+    for (; frames < total && !movie.stop; frames++) {
+      movie.now += 1000 / fps;
+      for (const res of movie.waiters.splice(0)) res(); // the animation takes its step for this moment
+      await realSleep(0); // and whatever follows from it; the page stays usable
+      // The data of the next time is still loading: the movie waits there, its clock stands still
+      while (anim.playing && anim.loading && !movie.stop) {
+        info(`Frame ${frames + 1} of ${total}: waiting for the data of the next time…`);
+        await realSleep(30);
+      }
+      if (movie.stop) break;
+      drawFrame(movie.now, 1 / fps);
+      composeMovieFrame(ctx, width, height, overlays); // now: the view's picture is gone after this turn
+      await encoder.add(out, frames);
+      const t = performance.now();
+      if (t - shown > 300) {
+        shown = t;
+        const rate = (frames + 1) / ((t - started) / 1000);
+        info(`Frame ${frames + 1} of ${total} (${Math.round(((frames + 1) / total) * 100)}%) · ${rate.toFixed(1)} frames a second · about ${fmtDuration((total - frames - 1) / rate)} left`);
+      }
+    }
+    if (movie.stop !== 'cancel' && frames > 0) {
+      info(`Writing the movie of ${frames} frames…`);
+      blob = await encoder.finish();
+    } else {
+      encoder.cancel();
+    }
+  } catch (e) {
+    console.error(e);
+    encoder?.cancel();
+    info(`No movie: ${e.message}`, true);
+    setStatus(`No movie: ${e.message}`, true);
+    frames = -1;
+  } finally {
+    // Back to the real clock, from where the movie's ended, and to the view's own pixels
+    if (movie.active) clockOffset = performance.now() - movie.now;
+    movie.active = false;
+    for (const res of movie.waiters.splice(0)) res();
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    $('movieRecord').textContent = 'Record movie';
+    $('movieCancel').disabled = true;
+    requestRender();
+  }
+  if (blob) {
+    const d = new Date(), two = (v) => String(v).padStart(2, '0'); // named by the local date and time
+    const name = `edr-3d-${d.getFullYear()}${two(d.getMonth() + 1)}${two(d.getDate())}-${two(d.getHours())}${two(d.getMinutes())}${two(d.getSeconds())}.mp4`;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    const text = `Movie saved as ${name}: ${(frames / fps).toFixed(frames % fps ? 1 : 0)} s, ${width}×${height} pixels, ${(blob.size / 1e6).toFixed(1)} MB, made in ${fmtDuration((performance.now() - started) / 1000)}`;
+    info(text);
+    setStatus(text);
+  } else if (frames >= 0) {
+    info('Movie cancelled');
+  }
+}
+$('movieRecord').addEventListener('click', () => {
+  if (movie.active) movie.stop = 'save';
+  else recordMovie();
+});
+$('movieCancel').addEventListener('click', () => { if (movie.active) movie.stop = 'cancel'; });
 
 // ---------------------------------------------------------------- helpers
 
@@ -2901,7 +3348,7 @@ function option(value, text) {
   return o;
 }
 
-const vscale = () => Number($('vscale').value) || 1; // ×1 … ×10, ×15 or ×20 (Vertical scale)
+const vscale = () => Number($('vscale').value) || 1; // ×1 (true scale) … ×100 (Vertical scale)
 
 function paramUnit(id) {
   const u = state.collection?.parameter_names?.[id]?.unit?.symbol;
@@ -2909,10 +3356,18 @@ function paramUnit(id) {
   return s === 'C' ? '°C' : s && s !== 'unknown' && s !== '-^-' ? s : '';
 }
 
-// Pressure (hPa) → ISA altitude (km), tropospheric + isothermal stratospheric layer.
-function isaAltitudeKm(p) {
-  if (p >= 226.32) return 44.3308 * (1 - (p / 1013.25) ** 0.190263);
-  return 11 + 6.3416 * Math.log(226.32 / p);
+
+// A wind speed in the other units too, for the read-out under the mouse: knots, km/h and Beaufort (after its own
+// unit, which is left out here). Beaufort by the whole knots, as the scale is defined: the lowest of forces 1 to 12.
+// '' for other parameters, and for a unit that is not a speed.
+const BEAUFORT_KT = [1, 4, 7, 11, 17, 22, 28, 34, 41, 48, 56, 64];
+function windSpeedAlso(value, unit, param) {
+  if (!(value === value) || !/wind[-_ ]?(speed|gust)/i.test(param ?? '')) return '';
+  const own = /kn|kt/i.test(unit) ? 'kt' : /km\s*\/?\s*h/i.test(unit) ? 'km/h' : /^m\s*(\/|\s|\.)?\s*s/i.test(unit) ? 'm/s' : null;
+  if (!own) return '';
+  const kt = value * { kt: 1, 'km/h': 1 / 1.852, 'm/s': 1 / 0.514444 }[own];
+  const bft = BEAUFORT_KT.filter((lowest) => Math.round(kt) >= lowest).length;
+  return `${own === 'kt' ? '' : ` · ${fmt(kt, 1)} kt`}${own === 'km/h' ? '' : ` · ${fmt(kt * 1.852, 0)} km/h`} · ${bft} Bft`;
 }
 
 const lerpArr = (arr, f) => {
@@ -3008,7 +3463,9 @@ async function loadCollection(collectionUrl, prefer = {}) {
   }
   // Pressure-altitude placement is for model levels; pressure and height levels are placed by their value
   $('vmode').disabled = state.vertical.kind !== 'level';
-  $('vmode').title = state.vertical.kind !== 'level' ? `The ${state.vertical.label} are placed at their height` : '';
+  // (no title of its own for model levels: an empty one would hide the label's, which explains the choices)
+  if (state.vertical.kind !== 'level') $('vmode').title = `The ${state.vertical.label} are placed at their height`;
+  else $('vmode').removeAttribute('title');
 
   const isel = $('instance');
   isel.innerHTML = '';
@@ -3180,9 +3637,13 @@ function buildRequest(datetime = $('datetime').value) {
     derive: cloud ? { rh: { ...cloud, out: CLOUD_RH_PARAM, kelvin: { K: true, '°C': false }[paramUnit(cloud.t)] ?? null } } : undefined,
     resolution: serverResolution() ?? nativeResolution(proj, bbox, stride),
   };
-  const vkind = vertical.kind, vmodeUsed = vkind === 'level' ? vmode : 'level';
-  const meta = { param, selection, wind, cloud, advect, vmode: vmodeUsed, vkind, vkm: vertical.km, pressureParam, crs, proj, unit: cloud ? '%' : paramUnit(param), datetime, instance: opts.instance };
-  return { opts, meta, key: JSON.stringify([opts.collectionUrl, opts.instance, datetime, opts.bbox, opts.crs, levels, params, opts.stride, opts.resolution, vmodeUsed]) };
+  const vkind = vertical.kind;
+  // Height per level: the heights of the loaded levels (see ensureLevelHeights); evenly spaced while they are not known
+  const levelKm = vkind === 'level' && vmode === 'heights' ? levelHeightsOf(opts.collectionUrl, levels) : null;
+  const vmodeUsed = vkind !== 'level' || (vmode === 'heights' && !levelKm) ? 'level' : vmode;
+  const meta = { param, selection, wind, cloud, advect, vmode: vmodeUsed, levelKm, vkind, vkm: vertical.km, pressureParam, crs, proj, unit: cloud ? '%' : paramUnit(param), datetime, instance: opts.instance };
+  // The key says what is loaded: the same for evenly spaced levels and for heights per level (no pressure field)
+  return { opts, meta, key: JSON.stringify([opts.collectionUrl, opts.instance, datetime, opts.bbox, opts.crs, levels, params, opts.stride, opts.resolution, vmodeUsed === 'pressure' ? 'pressure' : 'level']) };
 }
 
 // "300x300" (or "300 × 300", "300,300") → [300, 300]; empty → null (the server's own grid)
@@ -3637,6 +4098,37 @@ function showGrid(grid) {
   updateLoadBlocks(); // the frame around the shown time
 }
 
+// Height per level (Vertical coordinate): the heights of the model levels of this collection, from the pressure,
+// temperature and dew point in one column of the model, at the centre of the area and the time in the panel: one position query of a few kB,
+// once per collection (every time and area after it uses the same heights, so the scene keeps its shape). When it
+// cannot be had the levels stay evenly spaced, and levelHeightsNote says why.
+let levelHeightsNote = '';
+async function ensureLevelHeights(signal) {
+  levelHeightsNote = '';
+  const url = state.collectionUrl, vertical = state.vertical;
+  if ($('vmode').value !== 'heights' || vertical?.kind !== 'level' || !vertical.values.length || levelHeights.has(url)) return;
+  const param = pressureParamOf(state.collection);
+  try {
+    if (!state.collection?.parameter_names?.[param]) throw new Error(`this collection has no ${param}`);
+    const [w, s, e, n] = readBBox();
+    // With the temperature and the dew point of the column, when the collection has them: the heights then follow
+    // from the model's own air, not from the standard atmosphere (see columnHeightsKm)
+    const air = cloudPairOf(state.collection);
+    const column = await loadLevelColumn({
+      collectionUrl: url, instance: $('instance').value, datetime: $('datetime').value, levels: vertical.values,
+      params: [param, ...(air ? [air.t, air.td] : [])],
+      lon: +((w + e) / 2).toFixed(3), lat: +((s + n) / 2).toFixed(3),
+    }, { signal });
+    if (!column[param].size) throw new Error(`no ${param} at the centre of the area`);
+    // Above the surface there: the lowest level of the collection (a few metres above the ground) is at 0 m
+    levelHeights.set(url, columnHeightsKm({ pressure: column[param], temperature: air && column[air.t], dewPoint: air && column[air.td] }).km);
+  } catch (e) {
+    if (e.name === 'AbortError') throw e;
+    console.warn(e);
+    levelHeightsNote = `. Levels evenly spaced: their heights could not be loaded (${e.message})`;
+  }
+}
+
 // Shows the time of the panel settings: from memory, the local cache or the server (Data → Local cache → Clear
 // empties the local cache, so the times are loaded from the server again)
 // retry: what Try again does when the load fails (default: this load again)
@@ -3649,6 +4141,8 @@ async function loadData({ retry = () => loadData() } = {}) {
   state.abort?.abort();
   const ac = new AbortController();
   state.abort = ac;
+  try { await ensureLevelHeights(ac.signal); } catch { /* another load took over */ }
+  if (state.abort !== ac) return;
   let request;
   try {
     request = buildRequest();
@@ -3660,7 +4154,7 @@ async function loadData({ retry = () => loadData() } = {}) {
   const cached = cachedFrame(request.key);
   if (cached) {
     showGrid(Object.assign(cached, request.meta));
-    setStatus(`Shown from memory: ${cached.nx}×${cached.ny}×${cached.nz} points at ${opts.datetime}`);
+    setStatus(`Shown from memory: ${cached.nx}×${cached.ny}×${cached.nz} points at ${opts.datetime}${levelHeightsNote}`);
     if (state.abort === ac) state.abort = null;
     return true;
   }
@@ -3683,7 +4177,7 @@ async function loadData({ retry = () => loadData() } = {}) {
     const s = ((performance.now() - t0) / 1000).toFixed(grid.fromStore ? 2 : 1);
     const step = grid.stride > 1 ? ` (${grid.sourceSize.join('×')} averaged ${grid.stride}×${grid.stride})`
       : grid.serverReduced ? ' (fewer cells, chosen by the server)' : '';
-    setStatus(`Loaded ${grid.nx}×${grid.ny}×${grid.nz} points${grid.proj ? ' on the native grid' : ''}${step}${grid.fromStore ? ' from the local cache' : ` with ${grid.requests} request${grid.requests > 1 ? 's' : ''}`} in ${s} s`);
+    setStatus(`Loaded ${grid.nx}×${grid.ny}×${grid.nz} points${grid.proj ? ' on the native grid' : ''}${step}${grid.fromStore ? ' from the local cache' : ` with ${grid.requests} request${grid.requests > 1 ? 's' : ''}`} in ${s} s${levelHeightsNote}`);
     return true;
   } catch (e) {
     if (e.name === 'AbortError') setStatus('Cancelled');
@@ -3732,10 +4226,10 @@ function skyTime() {
   const shown = shownTimeOf(state.grid) || state.grid?.datetime; // an in-between frame has its own time
   const fallback = shown ? Date.parse(shown) : Date.now();
   if (!anim.playing || skyClock.from == null) return fallback;
-  const f = THREE.MathUtils.clamp((performance.now() - skyClock.start) / skyClock.duration, 0, 1);
+  const f = THREE.MathUtils.clamp((appNow() - skyClock.start) / skyClock.duration, 0, 1);
   return skyClock.from + (skyClock.to - skyClock.from) * f;
 }
-function startSkyClock(time, nextTime, start = performance.now()) {
+function startSkyClock(time, nextTime, start = appNow()) {
   const from = Date.parse(time), to = Date.parse(nextTime);
   Object.assign(skyClock, { from, to: to > from ? to : from, start, duration: Math.max(Number($('vcSpeed').value), 50) });
 }
@@ -3792,6 +4286,8 @@ function updatePlayButton() {
   $('vcPlay').title = anim.playing ? 'Pause the animation' : 'Animate over time';
   $('vcPlay').classList.toggle('active', anim.playing);
   $('vcStop').disabled = !anim.playing && $('vcTime').value === firstTime(); // already at the start
+  $('vcNow').disabled = !anim.playing && $('vcTime').value === nowTime(); // already there
+  updateStepButtons();
   updateLoadBlocks();
 }
 
@@ -3820,6 +4316,11 @@ async function startAnimation() {
   scrub.target = null;
   scrub.waiting = false;
   anim.playing = true;
+  // This run of the animation: it ends when the animation stops, and also when another run has started meanwhile
+  // (paused and played again before this one noticed, e.g. within a slow frame): otherwise both would go on, each
+  // showing its own times in turn
+  const run = (anim.run = (anim.run ?? 0) + 1);
+  const live = () => anim.playing && anim.run === run;
   anim.abort = new AbortController();
   const { signal } = anim.abort;
   updatePlayButton();
@@ -3831,24 +4332,28 @@ async function startAnimation() {
     return loop.start + ((((i - loop.start + k) % loop.n) + loop.n) % loop.n);
   };
   let current = state.grid; // the grid shown for times[index]
-  let shownAt = performance.now();
+  let shownAt = appNow();
+  anim.loading = false;
   holdSkyClock(times[index]);
   requestRender();
   try {
-    while (anim.playing) {
+    while (live()) {
       const next = after(index);
       const request = buildRequest(times[next]);
       const ready = !!cachedFrame(request.key); // loading shows in the block bar in the view
+      anim.loading = !ready; // a movie being recorded waits for it (see recordMovie)
       const grid = await fetchFrame(request, { signal });
+      if (!live()) break;
+      anim.loading = false;
       // Load the next times while this one is shown (Prefetch in the view bar)
       const ahead = Number($('vcPrefetch').value) || 1;
       for (let a = 1; a <= Math.min(ahead, loop.n - 1); a++) {
         fetchFrame(buildRequest(times[after(next, a)]), { signal }).catch(() => {});
       }
-      if (!anim.playing) break;
+      if (!live()) break;
       // The step to the next time starts when that one is there: from when this one was shown if it was in
       // memory already, otherwise now (the sky and the data waited at this time meanwhile)
-      const stepStart = ready ? shownAt : performance.now();
+      const stepStart = ready ? shownAt : appNow();
       const speed = Number($('vcSpeed').value);
       startSkyClock(times[index], times[next], stepStart);
       const t0 = Date.parse(times[index]), t1 = Date.parse(times[next]);
@@ -3858,7 +4363,7 @@ async function startAnimation() {
       if (tweening && canBlendOnGpu() && prepareVolumeBlend(grid)) {
         // On the GPU: only the blend between this time and the next changes, following the sky's clock
         let shown = -1;
-        while (anim.playing && performance.now() - stepStart < speed) {
+        while (live() && appNow() - stepStart < speed) {
           const f = THREE.MathUtils.clamp((skyTime() - t0) / (t1 - t0), 0, 1);
           const fq = continuous ? f : (Math.floor((f * (t1 - t0)) / tween) * tween) / (t1 - t0);
           if (fq !== shown && fq < 1) {
@@ -3866,7 +4371,7 @@ async function startAnimation() {
             const time = toIso(Math.round((t0 + fq * (t1 - t0)) / 60000) * 60000); // shown to the minute
             setVolumeBlend(fq, time); // the time line shows the moment; the HUD keeps the loaded time
           }
-          await new Promise((res) => requestAnimationFrame(res));
+          await nextFrame();
         }
       } else if (tweening) {
         // On the CPU: in between frames at whole multiples of the interval. Continuous with isosurfaces: the next
@@ -3877,7 +4382,7 @@ async function startAnimation() {
           grid.nx * grid.ny * grid.nz >= WORKER_MIN_POINTS;
         const step = tween || (surfaces() ? 0 : 5 * 60000);
         let shown = t0;
-        while (anim.playing && performance.now() - stepStart < speed) {
+        while (live() && appNow() - stepStart < speed) {
           const now = skyTime();
           const t = step ? t0 + Math.floor((now - t0) / step) * step : Math.round(now / 60000) * 60000;
           const busy = surfaces() && state.isos.some((i) => i.visible && i.busy);
@@ -3885,24 +4390,27 @@ async function startAnimation() {
             shown = t;
             showGrid(interpolateGrid(current, grid, (t - t0) / (t1 - t0), toIso(t)));
           }
-          await new Promise((res) => requestAnimationFrame(res));
+          await nextFrame();
         }
       } else {
-        await sleep(speed - (performance.now() - stepStart));
+        // In steps of at most 50 ms, so a movie that starts meanwhile takes over the clock
+        while (live() && appNow() - stepStart < speed) {
+          await (movie.active ? nextFrame() : sleep(Math.min(50, speed - (appNow() - stepStart))));
+        }
       }
-      if (!anim.playing) break;
+      if (!live()) break;
       $('datetime').value = times[next];
-      shownAt = performance.now();
+      shownAt = appNow();
       holdSkyClock(times[next]);
       showGrid(grid);
       $('vcAnimInfo').textContent = `${next - loop.start + 1}/${loop.n}`;
       setStatus(`Animating: ${times[next]} (${next - loop.start + 1} of ${loop.n}${loop.n < times.length ? `, times ${loop.start + 1}–${loop.start + loop.n} of ${times.length}` : ''}), ${frameCache.size} times in memory (${fmtBytes(frameCacheBytes)})`);
       index = next;
       current = grid;
-      await new Promise((res) => requestAnimationFrame(res)); // let the frame be drawn
+      await nextFrame(); // let the frame be drawn
     }
   } catch (e) {
-    if (e.name !== 'AbortError') {
+    if (e.name !== 'AbortError' && live()) {
       console.error(e);
       stopAnimation();
       setStatus(e.message, true);
@@ -3996,7 +4504,8 @@ function computeGeo() {
   const g = state.grid;
   const { nx, ny, nz, lons, lats } = g;
   const fromData = g.vmode === 'pressure' && !!g.data[g.pressureParam];
-  const key = fromData ? null : [viewKey(g), nz, g.vkind, g.levels.join(','), g.proj?.proj4 ?? ''].join('|');
+  const perLevel = g.vmode === 'heights' && g.levelKm; // model levels at one height each
+  const key = fromData ? null : [viewKey(g), nz, g.vkind, g.levels.join(','), perLevel ? perLevel.join(',') : '', g.proj?.proj4 ?? ''].join('|');
   if (key && key === geoKey && state.geo) return;
   geoKey = key;
   const lon0 = (lons[0] + lons[nx - 1]) / 2, lat0 = (lats[0] + lats[ny - 1]) / 2;
@@ -4008,10 +4517,11 @@ function computeGeo() {
   const ext = Math.max(px[nx - 1] - px[0], py[ny - 1] - py[0]);
   const pz = new Float32Array(nx * ny * nz);
   let levelSpacing = 0;
-  if (g.vkind === 'pressure' || g.vkind === 'height') {
-    // Pressure levels at their ISA height, heights above ground at their height
+  if (g.vkind === 'pressure' || g.vkind === 'height' || perLevel) {
+    // Pressure levels at their ISA height, heights above ground at their height, model levels at the height loaded
+    // for them
     for (let k = 0; k < nz; k++) {
-      const km = g.vkind === 'pressure' ? isaAltitudeKm(g.levels[k]) : g.levels[k] * (g.vkm ?? 0.001);
+      const km = perLevel ? perLevel[k] : g.vkind === 'pressure' ? isaAltitudeKm(g.levels[k]) : g.levels[k] * (g.vkm ?? 0.001);
       pz.fill(km * KM_SCALE, k * nx * ny, (k + 1) * nx * ny);
     }
   } else if (g.vmode === 'pressure' && g.data[g.pressureParam]) {
@@ -4389,8 +4899,8 @@ function windVolume(g) {
   const { nx, ny, nz, lons, lats, proj } = g, layer = nx * ny;
   const speed = g.data[g.advect.speed], dir = g.data[g.advect.dir];
   const cnx = Math.min(nx, 96), cny = Math.min(ny, 96);
-  const placedByHeight = g.vkind === 'pressure' || g.vkind === 'height' || (g.vmode === 'pressure' && !!g.data[g.pressureParam]);
-  const depth = placedByHeight ? 48 : nz;
+  const byHeight = placedByHeight(g);
+  const depth = byHeight ? 48 : nz;
   const kmPerHour = g.advect.toMs * 3.6, width = lons.at(-1) - lons[0], height = lats.at(-1) - lats[0];
   const { pz, zmin, zmax } = geo;
   const data = new Uint16Array(cnx * cny * depth * 2), du = new Float32Array(nz), dv = new Float32Array(nz);
@@ -4418,7 +4928,7 @@ function windVolume(g) {
       }
       for (let t = 0; t < depth; t++) {
         let u, v;
-        if (!placedByHeight) {
+        if (!byHeight) {
           u = du[nz - 1 - t]; // the lowest level first, as in the volume texture
           v = dv[nz - 1 - t];
         } else {
@@ -4465,9 +4975,9 @@ function prepareVolumeBlend(next) {
   const v = state.volume, g = state.grid;
   if (!v || !sameShape(g, next) || v.geo !== state.geo) return false;
   const { pz, zmin, zmax } = state.geo;
-  const placedByHeight = next.vkind === 'pressure' || next.vkind === 'height' || (next.vmode === 'pressure' && !!next.data[next.pressureParam]);
-  if (placedByHeight && next.vmode === 'pressure') return false; // heights from the data differ per time
-  const vol = resampleVolume(next.data[next.param], next.nx, next.ny, next.nz, pz, zmin, zmax, !placedByHeight, v.tex2?.image.data);
+  const byHeight = placedByHeight(next);
+  if (byHeight && next.vmode === 'pressure') return false; // heights from the data differ per time
+  const vol = resampleVolume(next.data[next.param], next.nx, next.ny, next.nz, pz, zmin, zmax, !byHeight, v.tex2?.image.data);
   if (vol.depth !== v.tex.image.depth) return false;
   if (v.tex2 && vol.data === v.tex2.image.data) v.tex2.needsUpdate = true;
   else {
@@ -4557,8 +5067,8 @@ function buildVolume() {
     }
     state.volume.nextGrid = null;
     const { pz, zmin, zmax } = state.geo, tex = state.volume.tex;
-    const placedByHeight = g.vkind === 'pressure' || g.vkind === 'height' || (g.vmode === 'pressure' && !!g.data[g.pressureParam]);
-    const vol = resampleVolume(g.data[g.param], g.nx, g.ny, g.nz, pz, zmin, zmax, !placedByHeight, tex.image.data);
+    const byHeight = placedByHeight(g);
+    const vol = resampleVolume(g.data[g.param], g.nx, g.ny, g.nz, pz, zmin, zmax, !byHeight, tex.image.data);
     if (vol.data === tex.image.data) {
       tex.needsUpdate = true;
       setVolumeWind('vel', g);
@@ -4569,8 +5079,8 @@ function buildVolume() {
   if (!g || g.nz < 2 || $('renderMode').value === 'iso') return;
   const { px, py, pz, zmin, zmax } = state.geo;
   // Evenly spaced model levels go into the texture as they are; anything placed at real heights is resampled
-  const placedByHeight = g.vkind === 'pressure' || g.vkind === 'height' || (g.vmode === 'pressure' && !!g.data[g.pressureParam]);
-  const vol = resampleVolume(g.data[g.param], g.nx, g.ny, g.nz, pz, zmin, zmax, !placedByHeight);
+  const byHeight = placedByHeight(g);
+  const vol = resampleVolume(g.data[g.param], g.nx, g.ny, g.nz, pz, zmin, zmax, !byHeight);
   const tex = createVolumeTexture(vol, g.nx, g.ny);
   volumeUniforms.vol.value = tex;
   volumeUniforms.texSize.value.set(g.nx, g.ny, vol.depth);
@@ -4699,7 +5209,9 @@ function buildGridCells() {
   const pts = [];
   for (const x of ex) pushSegment(pts, x, y0, zg, x, y1, zg, ny);
   for (const y of ey) pushSegment(pts, x0, y, zg, x1, y, zg, nx);
-  // Walls: west (x = x0) and north (y = y1), where the level labels are
+  // Walls: west (x = x0) and north (y = y1), where the level labels are. Lines of their own: the cells on the
+  // ground are laid at the surface with the map (see walkLayers), these stay at the heights of the data
+  const ground = pts.splice(0);
   for (const x of ex) pts.push(x, y1, zmin, x, y1, zmax);
   for (const y of ey) pts.push(x0, y, zmin, x0, y, zmax);
   for (let k = 0; k < nz; k++) {
@@ -4712,10 +5224,16 @@ function buildGridCells() {
       pts.push(x0, py[j], pz[a], x0, py[j + 1], pz[a + nx]);
     }
   }
-  const geom = new THREE.BufferGeometry();
-  geom.setAttribute('position', new THREE.Float32BufferAttribute(placeAll(pts), 3));
-  const mat = new THREE.LineBasicMaterial({ color: 0x9fb4c8, transparent: true, opacity: 0.18, depthWrite: false });
-  gridGroup.add(new THREE.LineSegments(geom, mat));
+  for (const part of [ground, pts]) {
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute('position', new THREE.Float32BufferAttribute(placeAll(part), 3));
+    const lines = new THREE.LineSegments(geom, new THREE.LineBasicMaterial({ color: 0x9fb4c8, transparent: true, opacity: 0.18, depthWrite: false }));
+    lines.userData.ground = part === ground;
+    gridGroup.add(lines);
+  }
+  gridGroup.position.set(0, 0, 0);
+  gridGroup.scale.set(1, 1, 1);
+  gridGroup.updateMatrixWorld(true);
 }
 
 const boxBuilt = { geo: null, globe: null };
@@ -5270,11 +5788,11 @@ function addIso(value = 10, color) {
   const row = document.createElement('div');
   row.className = 'iso-row';
   row.innerHTML = `
-    <input type="checkbox" checked title="Visible">
-    <input type="range" step="0.1" min="-80" max="40">
-    <input type="number" step="0.1">
-    <input type="color" title="Colour">
-    <button class="icon" title="Remove">✕</button>
+    <input type="checkbox" checked title="Show this threshold value: its isosurface and its part of the volume">
+    <input type="range" step="0.1" min="-80" max="40" title="The threshold value, in the parameter's unit: where the isosurface lies, and what the volume is filled above, below or around">
+    <input type="number" step="0.1" title="The threshold value, in the parameter's unit: type it for a value the slider does not reach exactly">
+    <input type="color" title="The colour of this isosurface, and of its band with Volume colour: Isosurface colours">
+    <button class="icon" title="Remove this threshold value">✕</button>
     <div class="tri"></div>`;
   const [chk, range, num, col, del] = row.querySelectorAll('input, button');
   iso.el = { row, range, num, info: row.querySelector('.tri') };
@@ -5595,7 +6113,7 @@ function buildLabels() {
       add(text(levels[k]), x, y, z);
       lastZ = z;
     }
-  } else if (vmode === 'pressure') {
+  } else if (vmode === 'pressure' || placedByHeight(state.grid)) {
     const kmMax = zmax / KM_SCALE, step = niceStep(kmMax, Math.max(1, Math.min(8, Math.floor((zmax * s) / (1.4 * h)))));
     for (let km = 0; km <= kmMax; km += step) add(`${km} km`, x, y, km * KM_SCALE * s);
   } else {
@@ -5739,6 +6257,8 @@ function syncViewControls() {
   $('vcTimePrev').disabled = t.selectedIndex <= 0;
   $('vcTimeNext').disabled = t.selectedIndex < 0 || t.selectedIndex >= t.options.length - 1;
   $('vcStop').disabled = !anim.playing && t.value === firstTime(); // already at the start
+  $('vcNow').disabled = !anim.playing && t.value === nowTime(); // already there
+  updateStepButtons();
 
   const iso = state.isos[0];
   $('vcThresholdWrap').hidden = !iso;
@@ -5800,10 +6320,20 @@ function pick() {
   const tip = $('tooltip');
   const g = state.grid;
   if (!g) { tip.hidden = true; return; }
+  const show = (lines) => { tip.innerHTML = lines.join('<br>'); tip.hidden = false; };
+  // With fog and mist: an airfield under the mouse goes first
+  const airfield = fogOn() ? airfieldUnderPointer() : null;
+  if (airfield) { show(fogUnderPointer()); return; }
   raycaster.setFromCamera(pointer, camera);
   const targets = [...sliceGroup.children, ...isoGroup.children];
   const hit = raycaster.intersectObjects(targets, false)[0];
-  if (!hit) { tip.hidden = true; return; }
+  if (!hit) {
+    // No surface or slice under the mouse: the visibility at the ground there, with fog and mist
+    const lines = fogUnderPointer();
+    if (lines) show(lines);
+    else tip.hidden = true;
+    return;
+  }
   const geom = hit.object.geometry, pos = geom.getAttribute('position'), ijkAttr = geom.getAttribute('ijk');
   const { a, b, c } = hit.face;
   [a, b, c].forEach((v, n) => { tri[n].fromBufferAttribute(pos, v); triIjk[n].fromBufferAttribute(ijkAttr, v); });
@@ -5814,12 +6344,12 @@ function pick() {
   const x = lerpArr(g.lons, ijk.x), y = lerpArr(g.lats, ijk.y);
   const [lon, lat] = g.proj ? g.proj.toGeo(x, y) : [x, y];
   const lines = [
-    `<b>${fmt(value, 2)} ${g.unit}</b>${iso ? ' (isosurface)' : ''}`,
+    `<b>${fmt(value, 2)} ${g.unit}${windSpeedAlso(value, g.unit, g.wind ? 'wind speed' : g.param)}</b>${iso ? ' (isosurface)' : ''}`,
     `${fmt(lon, 3)}°E ${fmt(lat, 3)}°N`,
     ...(g.proj ? [g.proj.degrees === false ? `grid x ${fmt(x, 1)} y ${fmt(y, 1)} ${g.proj.unit}` : `grid ${fmt(x, 3)}° rlon ${fmt(y, 3)}° rlat`] : []),
     g.vkind === 'pressure' || g.vkind === 'height'
       ? `${fmt(lerpArr(g.levels, ijk.z), g.vkm === 1 ? 2 : 0)} ${verticalInfo(g).unit}`
-      : `model level ${fmt(lerpArr(g.levels, ijk.z), 1)}`,
+      : `model level ${fmt(lerpArr(g.levels, ijk.z), 1)}${g.vmode === 'heights' && g.levelKm ? ` ≈ ${fmt(lerpArr(g.levelKm, ijk.z), 2)} km` : ''}`,
   ];
   if (g.wind) {
     const n = (Math.round(ijk.z) * g.ny + Math.round(ijk.y)) * g.nx + Math.round(ijk.x);
@@ -5836,6 +6366,10 @@ function pick() {
   if (p) {
     const hpa = sampleField(p, ijk.x, ijk.y, ijk.z);
     lines.push(`${fmt(hpa, 1)} hPa ≈ ${fmt(isaAltitudeKm(hpa), 2)} km`);
+  }
+  if (fogOn()) {
+    const m = fogVisibilityAt(x, y); // the model's visibility at the ground under it
+    if (m === m) lines.push(`visibility at the ground ${visibilityText(m)}${m < 15000 ? ` (${visibilityName(m)})` : ''}`);
   }
   tip.innerHTML = lines.join('<br>');
   tip.hidden = false;
@@ -5931,6 +6465,7 @@ async function applyPreset(p) {
   if (p.stride != null) $('stride').value = String(p.stride);
   if (p.levelStep != null) $('levelStep').value = String(p.levelStep);
   if (p.levelsPerRequest != null) $('levelsPerRequest').value = p.levelsPerRequest;
+  $('vmode').value = p.vmode ?? 'heights'; // presets without it draw the model levels at their height
   $('serverResolution').value = p.resolution ? p.resolution.join('x') : ''; // presets without it use the server's grid
   if (p.gridCells != null) $('gridOn').checked = p.gridCells; // drawn when the data is shown
   $('minimapOn').checked = p.minimap ?? false; // the minimap and the compass: presets without it hide them
@@ -5966,11 +6501,12 @@ async function applyPreset(p) {
   fitCamera(p.view); // a preset starts with its own view (or the default one)
   if (p.tour) {
     $('vcTour').checked = true;
-    // tour: true, 'slow' for Fly around slow, 'plane' or 'plane-slow' for Fly around as a plane, 'still' for View
-    // from space
+    // tour: true, 'slow' for Fly around slow, 'plane' or 'plane-slow' for Fly around as a plane, 'ship' for Fly
+    // around as a space ship, 'still' for View from space
     tour.slow = p.tour === 'slow' || p.tour === 'plane-slow';
     tour.still = p.tour === 'still';
-    startTour(p.tour === 'plane' || p.tour === 'plane-slow');
+    tour.ship = p.tour === 'ship';
+    startTour(p.tour === 'plane' || p.tour === 'plane-slow' || p.tour === 'ship');
   }
   if (p.walkHeight != null) $('vcWalkHeight').value = String(p.walkHeight);
   if (p.walk) startWalk();
@@ -6049,10 +6585,11 @@ for (const id of ['parameter', 'vcParam']) $(id).addEventListener('focus', () =>
   const more = document.createElement('details');
   more.className = 'subsection more-presets';
   const others = PRESETS.filter((p) => !p.featured);
-  more.innerHTML = `<summary>More presets (${others.length})</summary><div class="presets"></div>`;
+  more.innerHTML = `<summary title="The other presets: other servers and collections, among them a server on the maker's own machine">More presets (${others.length})</summary><div class="presets"></div>`;
   for (const p of [...PRESETS.filter((p) => p.featured), ...others]) {
     const b = document.createElement('button');
     b.innerHTML = `${p.name}<small>${p.description}</small>`;
+    b.title = 'Shows this view: opens its collection, loads the data and sets how it is drawn and where you look from';
     b.addEventListener('click', () => applyPreset(p));
     (p.featured ? $('presetList') : more.lastElementChild).append(b);
   }
@@ -6172,14 +6709,27 @@ $('collectionUrl').addEventListener('keydown', (e) => {
 });
 $('collectionUrl').addEventListener('change', () => openCollection());
 $('instance').addEventListener('change', () => updateDatetimes());
-$('vmode').addEventListener('change', () => {
-  if (state.grid && (state.grid.data[state.grid.pressureParam] || $('vmode').value === 'level')) {
-    state.grid.vmode = $('vmode').value;
-    rebuildAll();
-    fitCamera();
-  } else if (state.grid) {
+$('vmode').addEventListener('change', async () => {
+  const g = state.grid, vmode = $('vmode').value;
+  if (!g) return;
+  if (vmode === 'heights') {
+    // No other data: only the heights of the levels, loaded once
+    try { await ensureLevelHeights(); } catch { return; }
+    if (state.grid !== g || $('vmode').value !== vmode) return;
+    const levelKm = levelHeightsOf(state.collectionUrl, g.levels);
+    if (!levelKm) {
+      setStatus(levelHeightsNote ? levelHeightsNote.slice(2) : 'Levels evenly spaced: the heights of these levels are not known', true);
+      return;
+    }
+    Object.assign(g, { vmode, levelKm });
+  } else if (vmode === 'level' || g.data[g.pressureParam]) {
+    g.vmode = vmode;
+  } else {
     setStatus(`Pressure altitude needs ${pressureParamOf(state.collection)} — press Load`);
+    return;
   }
+  rebuildAll();
+  fitCamera();
 });
 
 $('isoOpacity').addEventListener('input', () => {
@@ -6282,6 +6832,29 @@ $('vcStop').addEventListener('click', async () => {
   const playing = anim.playing;
   await showTime(firstTime());
   if (playing) setStatus('Animation stopped, back at the first time of the loop');
+});
+// A time back and a time on, beside ▶ and ⏹: while the animation does not play (it steps by itself then), and not
+// beyond the first and the last time of the run
+function updateStepButtons() {
+  const t = $('vcTime'), i = t.selectedIndex;
+  $('vcStepBack').disabled = anim.playing || i <= 0;
+  $('vcStepOn').disabled = anim.playing || i < 0 || i >= t.options.length - 1;
+}
+$('vcStepBack').addEventListener('click', () => showTime($('vcTime').options[$('vcTime').selectedIndex - 1]?.value));
+$('vcStepOn').addEventListener('click', () => showTime($('vcTime').options[$('vcTime').selectedIndex + 1]?.value));
+// Now: the time of the run nearest to the present (its first or last time when the run does not hold the present)
+function nowTime() {
+  const { ms, iso } = timelineTimes(), now = Date.now();
+  let best = 0;
+  for (let k = 1; k < ms.length; k++) if (Math.abs(ms[k] - now) < Math.abs(ms[best] - now)) best = k;
+  return iso[best];
+}
+$('vcNow').addEventListener('click', async () => {
+  const value = nowTime();
+  if (!value) return;
+  const { ms } = timelineTimes(), now = Date.now();
+  const outside = now < Math.min(...ms) ? 'starts after the present: showing its first time' : now > Math.max(...ms) ? 'ended before the present: showing its last time' : '';
+  if ((await showTime(value)) && outside) setStatus(`This run ${outside}`);
 });
 $('vcSteps').addEventListener('change', () => updateLoadBlocks());
 const setThreshold = (value) => {
@@ -6401,7 +6974,7 @@ try { localStorage.removeItem('bgLoad'); } catch { /* nothing stored */ }
 
 // Move (view bar): orbiting with the mouse, flying with the keys, walking or flying around, one at a time. The keys
 // and the mouse still change it by themselves (a flight key flies, the mouse orbits again), and it follows.
-const moveMode = () => (walk.active ? 'walk' : tour.active ? (tour.plane ? (tour.slow ? 'tour-plane-slow' : 'tour-plane') : tour.still ? 'tour-still' : tour.slow ? 'tour-slow' : 'tour') : flight.active ? 'fly' : look.active ? 'look' : 'orbit');
+const moveMode = () => (walk.active ? 'walk' : tour.active ? (tour.plane ? (tour.ship ? 'tour-ship' : tour.slow ? 'tour-plane-slow' : 'tour-plane') : tour.still ? 'tour-still' : tour.slow ? 'tour-slow' : 'tour') : flight.active ? 'fly' : look.active ? 'look' : 'orbit');
 let hintMode = '';
 function syncMoveMode() {
   const sel = $('vcMode'), mode = moveMode();
@@ -6415,10 +6988,19 @@ $('vcMode').addEventListener('change', () => {
   const mode = $('vcMode').value;
   $('vcMode').blur(); // the keys work right away (a focused field would take them)
   if (mode === 'walk') startWalk(); // ends flying around and flying itself
-  else if (mode === 'tour-plane' || mode === 'tour-plane-slow') {
+  else if (mode === 'tour-plane' || mode === 'tour-plane-slow' || mode === 'tour-ship') {
+    const ship = mode === 'tour-ship', same = tour.plane && tour.ship === ship;
+    tour.ship = ship;
     tour.slow = mode === 'tour-plane-slow';
     tour.still = false;
-    if (!tour.plane) startTour(true); // already flying as a plane: only the pace changes
+    // Already flying as that: only the pace changes. From the plane to the space ship or back: onto its course from
+    // where you are, as from any other view
+    if (!same) startTour(true);
+    // As a space ship: the minimap and the compass come with it, they show where you are from far up
+    if (ship && tour.active) {
+      $('minimapOn').checked = true;
+      minimap.key = '';
+    }
   }
   else if (mode === 'tour' || mode === 'tour-slow' || mode === 'tour-still') {
     tour.slow = mode === 'tour-slow';
@@ -6444,6 +7026,7 @@ $('vcMode').addEventListener('change', () => {
 $('vcWalkSpeed').addEventListener('change', () => $('vcWalkSpeed').blur());
 $('vcWalkVisibility').addEventListener('change', () => {
   $('vcWalkVisibility').blur();
+  fog.told = ''; // says again when the model has no visibility
   requestRender(); // the haze follows in updateHaze
 });
 // Another eye height: rises or sinks to it (see walkStep)
@@ -6722,8 +7305,8 @@ function buildLayerVolume(layer, g, field) {
     [layer.tex, layer.tex2] = [layer.tex2, layer.tex];
   } else {
     const { pz, zmin, zmax } = state.geo;
-    const placedByHeight = g.vkind === 'pressure' || g.vkind === 'height' || (g.vmode === 'pressure' && !!g.data[g.pressureParam]);
-    const vol = resampleVolume(field, g.nx, g.ny, g.nz, pz, zmin, zmax, !placedByHeight, same ? layer.tex?.image.data : null);
+    const byHeight = placedByHeight(g);
+    const vol = resampleVolume(field, g.nx, g.ny, g.nz, pz, zmin, zmax, !byHeight, same ? layer.tex?.image.data : null);
     if (layer.tex && vol.data === layer.tex.image.data) layer.tex.needsUpdate = true;
     else {
       layer.tex?.dispose();
@@ -6748,14 +7331,14 @@ function buildLayerVolume(layer, g, field) {
 // blend between the two is shared. A layer whose parameter the next time lacks blends with itself.
 function prepareLayersBlend(next) {
   const { pz, zmin, zmax } = state.geo;
-  const placedByHeight = next.vkind === 'pressure' || next.vkind === 'height' || (next.vmode === 'pressure' && !!next.data[next.pressureParam]);
+  const byHeight = placedByHeight(next);
   for (const layer of state.layers) {
     if (!layer.mesh || !layer.tex) continue;
     const field = next.data[layer.param], u = layer.material.uniforms;
     u.vol2.value = layer.tex;
     layer.nextGrid = null;
     if (!field) continue;
-    const vol = resampleVolume(field, next.nx, next.ny, next.nz, pz, zmin, zmax, !placedByHeight, layer.tex2?.image.data);
+    const vol = resampleVolume(field, next.nx, next.ny, next.nz, pz, zmin, zmax, !byHeight, layer.tex2?.image.data);
     if (vol.depth !== layer.tex.image.depth) continue;
     if (layer.tex2 && vol.data === layer.tex2.image.data) layer.tex2.needsUpdate = true;
     else {

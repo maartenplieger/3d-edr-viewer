@@ -22,3 +22,6 @@ countries-50m.json of world-atlas 2.0.2, unchanged.
 The low-poly KNMI buildings in src/knmibuildings.js are made from the 3D BAG (https://3dbag.nl, LoD 2.2,
 CC BY 4.0, 3D geoinformation research group, TU Delft), located with OpenStreetMap
 (https://www.openstreetmap.org/copyright, ODbL). Both are in the repository; nothing is fetched at run time.
+
+The airfields shown with fog and mist (public/data/airfields.json: place, code and name of the large and medium
+airports) come from OurAirports (https://ourairports.com/data/, airports.csv), released to the public domain.

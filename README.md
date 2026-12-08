@@ -26,7 +26,7 @@ run time.
 
 On startup it applies the first preset, *Jet stream – DINI (uwcw-ha-det-dini-5p5km, geoservices)*: KNMI
 UWCW HARMONIE model-level wind speed for the latest run over the full model domain on its native rotated pole
-grid (every 4th level from level 4, 4×4 averaged), as a volume filled above 50 kt with vertical scale ×3. To
+grid (every 4th level from level 4, 4×4 averaged), as a volume filled above 50 kt with vertical scale ×50. To
 use other data, enter an EDR
 endpoint (e.g. `https://geoservices.knmi.nl/edr`) or a collection URL (`…/edr/collections/{id}`) at the top of
 the **Data** panel and press Enter or *Open*. An endpoint lists all its collections with at least two levels
@@ -41,7 +41,7 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
   line at the bottom.
 - **Panel.** « at the top of the panel (it stays there while the panel scrolls) hides it, so the 3D view gets the whole window; » in the top left corner of the view, beside the view bar,
   brings it back. The choice is remembered in the browser.
-- **Grid cells.** *Appearance → Grid cells* draws the cells in use: their edges on the ground, and on the
+- **Grid cells of the data.** *Appearance → Grid cells of the data* draws the cells in use: their edges on the ground, and on the
   west and north walls a line per column and per loaded level (following the actual heights in pressure
   altitude mode). With a horizontal step these are the averaged cells, on a native grid the native cells.
 - **Sun and moon.** *Appearance → Sun and moon at the shown time* puts the sun where it is at the shown time, seen from the centre
@@ -116,9 +116,21 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
   clouds). The relative humidity is computed in the cube worker after loading and averaging; the cloud fraction
   from it is cheap, so the slider takes effect at once, without loading again (other times follow when shown).
   Hovering shows the temperature, dew point and relative humidity too.
+- **Movie.** *Movie → Record movie* in the panel records what the view shows from then on (flying around, the
+  animation over time, your own flying) as an MP4 file, frame by frame: the app's clock goes on a frame of the
+  movie at a time, and every frame is drawn with all its pixels however long that takes, and only once the data
+  of the next time is loaded. So the movie is smooth where the view is not: a minute of movie is a minute of the
+  view at its usual speed, at 25, 30 or 60 frames a second. *Length* is 10 s to 5 minutes (1 minute by default);
+  pressing the button again stops early and saves what there is, *Cancel* saves nothing. *Size* is the view as it
+  is, or the view at 720, 1080, 1440 or 2160 pixels high (as wide as the shape of the view makes it). The clock,
+  the compass, the speed and height and the minimap are in the movie where they are in the view (when they are
+  shown, and *With the clock, compass and minimap* is ticked); the texts and controls of the page are not.
+  *Smooth* and *Faster while moving* are not used while recording. The frames are encoded as H.264 by the
+  browser (WebCodecs) and written by a small MP4 writer of the app's own (`src/movie.js`, loaded when a movie is
+  recorded), everything in memory until the file is saved; a browser that cannot encode H.264 says so.
 - **Smooth (30 fps).** A volume costs per pixel: every pixel is a ray through the data with tens of samples, so
   a large view of the clouds can drop to a few frames a second, while the rest of the scene costs next to
-  nothing. With *Appearance → Smooth (30 fps)* the volumes are drawn with fewer pixels and scaled up over the
+  nothing. With *Appearance → Performance → Smooth (30 fps)* the volumes are drawn with fewer pixels and scaled up over the
   rest of the view: the map, the lines, the labels and the sky stay sharp, and a volume is soft, so it loses
   little. As many pixels as keep the view at 30 frames a second or more: the scale goes down quickly when frames
   take long and up again slowly, and when the view stands still it is drawn once more with all pixels. The frame
@@ -130,7 +142,7 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
   drawn into it for its depth only, so what stands in front of a volume still hides it; that picture goes over
   the view. Along the edge of something in front of a volume the volume can be a pixel or two off.
 - **Faster while moving.** Drawing the volume costs per pixel, most of all from the ground, where every pixel of
-  the sky looks along all of the data. With *Appearance → Faster while moving* (off by default) the view is drawn
+  the sky looks along all of the data. With *Appearance → Performance → Faster while moving* (off by default) the view is drawn
   with fewer pixels while the camera moves (walking, flying, orbiting, flying around): as many as keep it at 30
   frames a second or more, down to 30% of the size in each direction, and sharp again when it stands still.
 - **Extra layers.** *Extra layers* in the panel draws other parameters in the same view as the main one:
@@ -158,7 +170,7 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
   with other ways of drawing (isosurfaces, slices) the in-between frames are the plain ones.
   Choosing either cloud parameter by hand (in the panel or
   the view bar) gives it the look of the cloud preset: a volume filled above 80.5% in *greys* over a fixed
-  0–100%, density 1.6, clouds from 50% relative humidity and vertical scale ×2 (`CLOUD_STYLE` in `src/main.js`);
+  0–100%, density 1.6, clouds from 50% relative humidity and vertical scale ×10 (`CLOUD_STYLE` in `src/main.js`);
   choosing another parameter again brings back the look from before.
 - **Kinds of levels.** EDR gives no usable vertical CRS here (`customvrs`), so the kind is told from the
   collection and parameter names: `…pl` are pressure levels (hPa), `…hagl` / `…height` heights above ground
@@ -168,7 +180,7 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
   consecutive levels as a range (`z=200/850`), otherwise a list. *Level from/to* select a range of those values,
   and switch to all levels when a collection has other levels than the previous one. Pressure levels are drawn at
   their ISA height and heights at their height, with labels like `500 hPa`, `1000 m` or `2.125 km`; model levels are spaced
-  evenly, or by their pressure in *Pressure altitude* mode.
+  evenly, by their pressure in *Pressure altitude* mode, or at one height each in *Height per level* mode.
 - **Large grids.** To keep sliders smooth at full resolution: isosurfaces of grids above 500k points are
   computed in a web worker (`src/isoworker.js`), only for the newest slider value, while the previous surface
   stays visible; while only the volume is shown no isosurface is computed at all. The volume threshold and
@@ -204,7 +216,8 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
   volume's fill threshold) with the volume density below it, how it is shown (volume filled above, below or in a band around the threshold, or
   an isosurface) and the vertical scale. They drive the same controls as the panel and stay in sync with it.
 - **Animation.** ▶ on the time line at the bottom of the view steps through the times of the run and wraps around; ⏸ pauses, ⏹ stops
-  at the first time of the loop. The loop-length menu (*all times*, or 6, 12, 24 or 48) limits the loop to that
+  at the first time of the loop, ⏮ and ⏭ beside them step a time back and on while it does not play, and *Now* stops at the time of the run nearest to the present (its first or last
+  time when the run does not hold the present). The loop-length menu (*all times*, or 6, 12, 24 or 48) limits the loop to that
   many times from the time shown when ▶ is pressed (shifted back when the run ends sooner); pausing and playing
   again keeps the loop, and the block bar dims the times outside it. The menu next to ▶ sets the time per
   frame, and *ahead* how many next times are loaded while one is shown (1–3, default 2:
@@ -230,8 +243,8 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
   most *ahead* at once; meanwhile the nearest time in memory is shown and the playhead already follows the
   pointer, and the moment appears when its times arrive. The texts in the bottom right (what is shown: the parameter, the time and run, the levels and the grid, the range, the sun and the moon; under them where you are while walking or flying, and the frame rate) describe the loaded time and only change when that changes, so they
   stay calm while animating.
-- **Above the ground.** Orbiting (and flying around) the camera stays above the ground: at least a person's 1.7 m
-  (stretched like the walker), flat and on the globe, so it does not go through the map or into the Earth.
+- **Above the ground.** Orbiting (and flying around) the camera stays above the ground: at least a person's 1.7 m,
+  flat and on the globe, so it does not go through the map or into the Earth.
 - **Down and up.** With the mouse (*Orbit* and *Look around*), holding <kbd>Shift</kbd> takes you down to the
   ground and <kbd>Space</kbd> up again: the height above the ground changes by a part of itself (from 1000 km
   down to 100 m in 8 s, the last metres as calmly as the first kilometres), down to a person's height. Orbiting,
@@ -260,15 +273,27 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
   `tour: 'still'`.
 - **Fly around as a plane.** *Move → Fly around (as plane)* flies the camera through the data by itself, like a
   fast plane on autopilot: a figure of eight over the data area in two and a half minutes (over the DINI domain
-  some 70 km/s over the map), climbing and descending between 30% and 50% of the data's height, the nose along
+  some 70 km/s over the map), its height changing all the time within what a plane flies: climbing and descending between 22% and 58% of
+  the data's height (of the model levels: with DINI some 1 to 4.5 km; two waves of different length over each
+  other, so no two stretches are alike) and once a lap slowly up to 84% (some 10 km) and down again, over the
+  middle of the area, for a while above the clouds, the nose along
   its course and banking into its turns, up to 40°. It starts from where the camera is and eases onto its
   course in 4 s; on the globe the same course lies over the curved data, the nose down to the horizon. Like
   *Fly around* it moves with the animation while that plays. A flight key takes over from the autopilot, at the
   speed and attitude it had; the mouse goes back to orbiting (or looking around). *Fly around (as plane, slow)*
   flies the same course in four times as long (ten minutes), banking less. Presets start them with
   `tour: 'plane'` or `tour: 'plane-slow'`.
-- **Sky on the globe.** From a height the horizon of the globe lies below the horizontal (heights are
-  stretched, so by several degrees): the sky reaches down to it, instead of ending at the horizontal.
+- **Fly around as a space ship.** *Move → Fly around (as space ship)* flies the plane's course in twice as long
+  (five minutes a lap), and in the two stretches where the plane is at its highest, a third of a lap before and
+  after the middle, far up: to 100 km of the map (in true scale 100 km; at least well above the data where its
+  heights are stretched) and back, so one flight shows the clouds from among them and from space. The heights
+  are mixed by their logarithms, so the climb is as calm in its first kilometres as in its last tens; some 6% of
+  the lap is above 50 km each time. Its view stays nearly level with the Earth's surface: it looks along the
+  ground under its course, not up along its climb, 10° below the horizon, so the horizon is in the upper part of
+  the view and the Earth fills the rest at any height; and it hardly banks (an eighth of what the plane does, 5° at
+  the most). Choosing it under *Move* also switches *Minimap and HUD* on, so you see where you are from far up. Presets
+  start it with `tour: 'ship'`, and set the minimap themselves (`minimap: true`).
+- **Sky on the globe.** From a height the horizon of the globe lies below the horizontal (the more the higher you are): the sky reaches down to it, instead of ending at the horizontal.
 - **Frame rate.** *Appearance → Frame rate* (on by default) shows in the bottom right of the view the frames
   drawn per second, the longest gap between two drawn frames (a stutter shows up there, orange above 50 ms) and
   the main-thread time per frame. The view is drawn on demand, so it says *idle* when nothing moves.
@@ -299,8 +324,8 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
   the data* continues the base map, as a reference for height and motion when flying low. The preset switches
   both on.
 - **Walking.** *Move → Walk* puts you on the ground like a person instead of flying: it glides down to
-  De Bilt (the Netherlands) in 2.5 s, south of the KNMI and facing it, eyes 5 m above the ground (stretched by
-  the vertical scale like every height; *Appearance → Eye height while walking* sets it, from a person's 1.7 m up to 1 km, rising
+  De Bilt (the Netherlands) in 2.5 s, south of the KNMI and facing it, eyes 5 m above the ground (in true scale,
+  whatever the vertical scale; *Appearance → Eye height while walking* sets it, from a person's 1.7 m up to 1 km, rising
   or sinking smoothly to it). *Visibility* (also when not walking) sets how far you see over the map (1–300 km, or off): everything fades
   into the haze as in real air, instead of the depth haze of *Appearance*, which is relative to the size of the
   data and hardly shows on the ground: of anything, exp(−3 × distance / visibility) is left (5% at the
@@ -311,22 +336,24 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
   nearly clear straight up and lost in the haze towards the horizon, where sky and ground meet in it. The KNMI stands there while walking as a reference for size: the tower
   with its white radar dome (about 44 m to the antenna, a dome of about 7 m) and, low poly, the main building,
   building C and an annex from the [3D BAG](https://3dbag.nl) (LoD 2.2, CC BY 4.0; `src/knmibuildings.js`). They
-  are in the scale of the scene's heights (5× per km), so the top of the tower is as high as the data at 44 m and
-  at vertical scale ×1 they have their true shape; the *Vertical* scale stretches their height only, as it does
-  the data's, not their width. You start 350 m south of the tower in those metres. A line goes straight up
-  through the tower, as through the Earth's axis, 2 km high; and on the ground around its foot lies a
+  have their true size on the map (`KNMI_SCALE`): their footprint always, and at vertical scale ×1 their height
+  and so their true shape. The *Vertical* scale stretches their height as it does the heights of the data, so the
+  top of the tower is always as high as data at 44 m (you, on foot, are not stretched). At vertical scale ×1
+  everything is in true scale: a cloud at 1 km is 1 km above you. You start
+  350 m south of the tower. A line goes straight up through the tower, as through the Earth's axis, 10 km
+  high; and on the ground around its foot lies a
   compass rose of 300 m in radius, true north up: the 32 points of the compass as a star (north in red), a mark
   per degree, the degrees every 10 and the letters of the eight winds. <kbd>W</kbd>/<kbd>S</kbd> forward and back, <kbd>A</kbd>/<kbd>D</kbd>
   strafe (step aside), <kbd>←</kbd>/<kbd>→</kbd> turn, <kbd>↑</kbd>/<kbd>↓</kbd> look up and down, <kbd>R</kbd> looks
-  straight ahead again, <kbd>Shift</kbd> 3× the pace, <kbd>Space</kbd> stops. The mouse works as in a video
+  straight ahead again, <kbd>Shift</kbd> 3× the pace, <kbd>Space</kbd> stops. Holding <kbd>Space</kbd> raises your eyes and holding
+  <kbd>Shift</kbd> while standing still lowers them, by a part of their height per second as when orbiting, from
+  a person's 1.7 m up to 20 km (above the clouds); the eye height menu shows the height they are at. The mouse works as in a video
   game while its left button is held: the mouse is captured (the cursor goes, and there is no edge of the
   screen to stop at) and moving it turns you and looks up and down; meanwhile the arrow keys walk and strafe
   like <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd>. Letting go gives the mouse back. With the right button
-  held you drag the scene instead: the view follows the mouse, as in a panorama (and as in *Look around*). *Appearance → Walking pace* sets the speed as it feels, from walking at 5 km/h up to 500 km/s (default
-  a car's 100 km/h). As the walker is stretched like every height (5× per km, times the vertical scale), the pace is too:
-  otherwise the ground would go by as slowly as seen from a tower. So you cover that much more of the map: at
-  vertical ×2 ten times as much (5 km/h walks 50 km/h over the map, the default car 1000 km/h). The bottom right shows
-  both. It works the same on the globe, where the ground curves away with the Earth, and ticking or
+  held you drag the scene instead: the view follows the mouse, as in a panorama (and as in *Look around*). *Appearance → Walking pace* sets the speed over the map, from walking at 5 km/h up to 500 km/s (default
+  a car's 100 km/h), in true scale like the walker: at 5 km/h you cover 5 km of the map in an hour. The bottom
+  right shows it. It works the same on the globe, where the ground curves away with the Earth, and ticking or
   unticking *Globe* keeps you where you are, at the same height and looking the same way (walking, flying or
   orbiting). While walking, the map under the
   data and the earth around it lie at the bottom of the data, a hair apart (normally they are drawn well below it,
@@ -344,7 +371,7 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
   the top of the view as in a game (under the view controls, or at the very top when those are folded away): the direction you look at in the middle (and in degrees under it) with 50° to either side,
   north, east, south and west, the four between them, a number every 30° and a mark every 5°, against true north (also on a
   rotated grid and on the globe; looking straight down it is the direction of the top of the view). To the left of the compass are the speed (what you cover over the map, in km/h or km/s; while walking the pace as it feels) and the height above the ground (km, or m below 1 km), in the lit segments of a digital clock, white as the compass' letters. To the right of the compass (under it where there is no room) a clock shows the date and time
-  shown, in UTC, as the lit segments of a digital clock; it follows the animation, also between two times. *Appearance → Ground grid* (on by default) draws faint lines on the ground there, every 100 m,
+  shown, in UTC, as the lit segments of a digital clock; it follows the animation, also between two times. *Appearance → Ground grid* (on by default) draws thin blue lines on the ground there (blue, to tell them from the grey grid cells of the data), every 100 m,
   1 km, 10 km and 100 km over the map, for a sense of distance; the finer ones fade out towards the horizon, and the higher your eyes
   are the fewer there are (each kind is gone once you are higher than its lines are apart).
   *Base map → Plain ground (no map)* gives the ground one colour instead of a map, of which a
@@ -353,19 +380,35 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
   under the mouse, and the near plane follows the camera's distance to the orbit point and the ground, so it is
   not cut away). Loading the same area with another
   horizontal or vertical step keeps you (walking, flying or orbiting) at the same place on the Earth.
-- **Presets.** The *Presets* section applies a complete view in one click. The three KNMI geoweb gateway presets
-  (`featured: true`) are listed on top, the others under the collapsed *More presets*. They load 3 times ahead while
-  animating (`prefetch: 3`, the *ahead* choice of the animation bar) and the other times in the background while
-  not animating (`bgLoad: true`, *Load the other times in the background*); presets without these load 2 ahead
-  and switch the background loading off. The first one in the
-  list in the code, *Jet stream – DINI (geoservices)*, is also the start view. Presets are defined in the
-  `PRESETS` list in `src/main.js`.
-  - *Jet stream – DINI (uwcw-ha-det-dini-5p5km, geoservices)*: KNMI UWCW HARMONIE DINI from
+- **Presets.** The *Presets* section applies a complete view in one click. The KNMI presets all use
+  `geoservices.knmi.nl` (`uwcw-ha-det-dini-5p5km.ml`); three of them (`featured: true`) are listed on top, the
+  others under the collapsed *More presets*. A preset can load more times ahead while animating (`prefetch`, the
+  *ahead* choice of the animation bar; 2 without it) and the other times in the background while not animating
+  (`bgLoad: true`, *Load the other times in the background*; off without it). The first one in the list in the
+  code, *Jet stream – DINI (geoservices)*, is also the start view. Presets are defined in the `PRESETS` list in
+  `src/main.js`.
+  - *Jet stream – DINI (geoservices)*: KNMI UWCW HARMONIE DINI from
     `geoservices.knmi.nl`, on the model's native rotated pole grid (`crs=native`, no resampling to lon/lat),
     wind speed on the full model domain, every 4th model level from level 4 (8 levels per request), 4×4
-    averaged, as a volume filled above 50 kt with vertical scale ×3, with the sky and the earth surface on.
-  - *Jet stream core on the globe – DINI (geoservices)*: the same data on the globe, only the core of the jet
-    stream (filled above 93.5 kt, density 0.83, vertical scale ×5), with the sun, moon, stars and star names,
+    averaged, as a volume filled above 50 kt with vertical scale ×50, with the sky and the earth surface on.
+  - *Clouds from space – DINI (geoservices)*: the derived cloud fraction from air temperature and dew point (see
+    *Clouds from temperature and dew point*; clouds from 50% relative humidity) moving with the wind (see *Clouds
+    moving with the wind*), every 2nd level from level 4, as a volume filled above 80.5% in the *greys* colour map
+    over a fixed 0–100% (the same shades for every time), density 1.6, in true scale (vertical scale ×1), on the
+    globe, seen from high above the south of the domain, with the sun, moon and star names, 150 km visibility
+    (`visibility`; presets without it switch it off), without the box around the data (`box: false`), continuous
+    in-between frames and 4 s per time when animating (`frameTime`). With step 2 geoservices sends every 2nd cell
+    of the native grid (`resolution-x`/`resolution-y`, see *Server resolution*): a time is 44 levels of 338×282
+    of the 676×564 cells with four parameters, some 18 MB to download in 4 requests of 11 levels
+    (`levelsPerRequest: 11`), each about 10 s. Presets can set the colour map, the volume colour and a fixed colour-bar
+    range (`colormap`, `volColor`, `range`); presets without them use *turbo*, the filled range and the auto
+    range. `cloudRh` sets the critical relative humidity.
+  - *Clouds by plane – DINI (geoservices)*: the same clouds, seen from a plane that flies through them by itself
+    (`tour: 'plane-slow'`, see *Fly around as a plane*), in the light of the shown time (`realLight: true`, see
+    *Realistic light*), without the grid cells (`gridCells: false`). It starts the animation (`play: true`) at
+    8 s per time (`frameTime: 8000`), which waits for the times that are not loaded yet.
+  - *Jet stream core on the globe – DINI (geoservices)*: the jet stream data on the globe, only the core of the
+    jet stream (filled above 93.5 kt, density 0.83, vertical scale ×25), with the sun, moon, stars and star names,
     continuous in-between frames, seen from the south-east. Presets can set their own camera view
     (`view: { azimuth, elevation, distance }`), and switch the globe, sun and star names on or off.
   - *Jet streams – global (ECMWF IFS, meteocore)*: ECMWF IFS from FMI's meteocore, wind speed on all 14 pressure
@@ -374,50 +417,8 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
     with the sun, moon, stars and star names, flying around the Earth's axis.
   - *Jet stream – Nordic (MEPS, meteocore)*: the MEPS forecast from FMI's meteocore
     (`https://meteocore.app.meteo.fi/edr`), wind speed on 13 pressure levels (1000–50 hPa) at their height,
-    filled above 25 m/s (≈ 50 kt) with vertical scale ×15. The full domain at the native 2.5 km grid is over
+    filled above 25 m/s (≈ 50 kt) with vertical scale ×75. The full domain at the native 2.5 km grid is over
     meteocore's limit of a million values per request, so the server resamples it to 300×300 points.
-  - *Jet stream – DINI sounding (KNMI geoweb gateway)*: the DINI model levels (`uwcw-ha-det-dini-5p5km.ml`) from
-    the adaguc-server behind the KNMI geoweb gateway (`https://geoweb-adaguc-tyk-gateway.geoweb.knmi.cloud/edr`).
-    As the first preset, but with every 4th native cell chosen by the server
-    (`resolution-x=169&resolution-y=141`) and all 22 levels in one request: 1.2–2.2 s, where 2 to 11 requests
-    take 2.3–4.6 s.
-  - *Jet stream – DINI sounding, Zarr on disk (adaguc-server in Docker)*: for the time being, and only listed
-    when the viewer runs on this machine: the same view of the same model output, stored as Zarr on disk (one
-    store per run and time step), from the adaguc-server in Docker on `https://plieger-precision-5680`
-    (`uwcw_ha43_dini_sounding_zarr_disk`), with vertical scale ×6. The stores are chunked per vertical column, so
-    start the server with `ADAGUC_CHUNK_CACHE_MB=128`: the server then decodes a chunk once per request, and all
-    22 levels in one request take about 0.25 s.
-  - *Clouds – DINI sounding, Zarr on disk (adaguc-server in Docker)*: the same stores, every 2nd cell and every
-    2nd level, with the derived cloud fraction from air temperature and dew point (see *Clouds from temperature
-    and dew point*) with clouds from 50% relative humidity, as a volume filled above 80.5% in the *greys* colour
-    map over a fixed 0–100% (the same shades for every time), density 1.6, vertical scale ×1 and continuous
-    in-between frames, 4 s per time when animating (`frameTime`), with the sun, moon and star names. It starts
-    walking (see *Walking*; `walk: true`) with the eyes at 5 m (`walkHeight`) and 150 km visibility
-    (`visibility`; presets without it switch it off), without the box around the data (`box: false`). Presets can set
-    the colour map, the volume colour and a fixed colour-bar range (`colormap`, `volColor`, `range`); presets
-    without them use *turbo*, the filled range and the auto range. `cloudRh` sets the critical relative humidity.
-  - *Clouds moving with the wind – DINI sounding, Zarr on disk (adaguc-server in Docker)*: the clouds preset with
-    the parameter *Clouds moving with the wind* (see there): smoother between the times of an animation.
-  - *Clouds from space – DINI sounding, Zarr on disk (adaguc-server in Docker)*: the same clouds moving with the
-    wind, on the globe, seen from high above the south of the domain, orbiting with the mouse.
-  - *Rain in 3D – radar composite (adaguc-server in Docker)*: also only listed on this machine: the 3D radar
-    composite of the Netherlands (`radar3d_netcdf.radar3d` from the adaguc-server in Docker on
-    `https://plieger-precision-5680`, 28 May 2024, seven times
-    of 5 minutes), on its native polar stereographic grid of 700×765 cells of 1 km, every 2nd cell: reflectivity
-    on the 40 heights from 0.125 to 9.875 km (above that there is hardly an echo), as a volume filled above
-    15 dBZ with vertical scale ×3 and volume *Quality* 500. A time takes the server 0.9 s in 4 requests; resampled
-    to lon/lat (*Grid* → EPSG:4326) it reprojects every level and takes three to four times as long. The
-    dataset needs `type="vertical"` on its height dimension in the adaguc-server dataset configuration: without
-    it the server ignores `z` and returns only the lowest level.
-  - *Clouds from space – DINI sounding, KNMI geoweb gateway*: the clouds from space from the KNMI geoweb gateway,
-    listed everywhere, in 4 requests of 11 levels (`levelsPerRequest: 11`): 14–16 s for a time, against 19 s in
-    one request, 14–17 s in 2 and 20 s in 8. It stays the fastest under constant load: in a 20-minute test the
-    gateway's autoscaling made loads 25% faster after 5–10 minutes, and then 4 requests took 16 s, 2 took
-    17–19 s, 8 or 11 took 20 s and one took 23 s. For the jet stream one request or 4 are equally fast.
-  - *Clouds by plane – DINI sounding, KNMI geoweb gateway*: the same clouds from the gateway, seen from a plane
-    that flies through them by itself (`tour: 'plane-slow'`, see *Fly around as a plane*), in the light of the
-    shown time (`realLight: true`, see *Realistic light*), without the grid cells (`gridCells: false`). It
-    starts the animation (`play: true`) at 8 s per time (`frameTime: 8000`).
 - **Server resolution.** *Server resolution* (e.g. `300x300`) asks the server to resample the data to that
   many points in x and y (EDR `resolution-x` / `resolution-y`), for servers that support it; empty uses the
   server's own grid. Unlike the horizontal step, which averages after downloading, this makes the requests
@@ -447,9 +448,52 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
   wait. A collection and its list of instances are also asked at the same time.
   *Vertical step* n loads only every n-th level from *Level from* (e.g. 1, 4, 7, … for 3), requested as a
   list (`z=1,4,7,10,13`); that means fewer requests and faster loading, at a coarser vertical resolution.
-- **Vertical coordinate.** *Model level index* spaces levels evenly, which stretches the
+- **Fog and mist.** *Visibility → from the model: fog and mist* (view bar) shows fog and mist as the model has
+  them: its own visibility at 2 m (`visibility_in_air_hagl`), which the model diagnoses from its cloud water and
+  rain. The model levels offered here have neither, so from temperature and dew point only where the air is
+  saturated follows, not how thick the fog is. The field comes from the collection with the near-surface fields
+  beside the open one (the same name ending in `.hagl` instead of `.ml`), asked on the grid of the data for the
+  shown time and the next: one level and one parameter, so a small request per time (the near-surface fields can
+  come a run later than the model levels: then the newest run that has them is used). Two things follow from it.
+  On the ground lies a white layer, as opaque as the fog hides the ground: nearly all of it below 200 m, most of
+  it in fog (below 1 km), a veil in mist (below 5 km), nothing from 15 km; a yellow line on the ground surrounds
+  the mist (where the visibility is 5 km) and an orange one the fog within it (1 km), a pixel and a half wide at
+  any distance. And around the camera the visibility of
+  the haze is the model's where the camera is, while it is low: fully below 150 m above the ground, not at all
+  above 600 m (from higher up the haze of the whole view would hide what is clear elsewhere, and the layer on the
+  ground shows the fog instead); the model stops at 50 km, which counts as clear air. Between two times of an
+  animation both follow the shown moment. The large and medium airports within the area are dots on the ground
+  (the large ones larger; from [OurAirports](https://ourairports.com/data/), public domain,
+  `public/data/airfields.json`, fetched when fog and mist are first shown): light where the air is clear, yellow
+  where the model has mist on them (a visibility below 5 km) and red where it has fog (below 1 km). The dots show
+  through the clouds: they are drawn once more at the end, over the volumes (still behind the Earth). A small
+  legend at the right of the view says what the layer, the two lines and the dots are, while fog and mist are
+  shown. Hovering gives the visibility at the ground under
+  the mouse, with *fog* or *mist*, also where no surface or slice is under it; on an airfield its code, name and
+  visibility. A collection without such fields beside it says so in the status line: geoservices.knmi.nl
+  has the near-surface collection, but not (yet) the visibility in it, so there is no preset for it now. `src/fog.js`.
+- **True scale.** Heights are in the map's km: at *Vertical scale* ×1 everything is in true scale (a cloud at
+  1 km is 1 km above the map, on the globe a thin layer around the Earth). The vertical scale (×1 to ×100) is the
+  only thing that stretches heights: those of the data, and of the KNMI with them; the walker and the walking
+  pace are never stretched. The cloud presets are in true scale; the jet stream presets stretch the heights (×20 to
+  ×75), as a jet stream is some 10 km high over thousands of km.
+- **Vertical coordinate.** Of model levels; *Height per level* is the default, when the app starts and for every
+  preset (a preset can name another with `vmode`). *Model level index* spaces levels evenly, which stretches the
   boundary layer where the 10 °C surface lives. *Pressure altitude* also loads
-  `air_pressure_ml` and places every grid point at its ISA altitude.
+  `air_pressure_ml` and places every grid point at its ISA altitude. *Height per level* places every model level
+  at one height above the surface, as it is in one column of the model at the centre of the area, asked once per
+  collection with an EDR position query of a few kB: the pressure, and the temperature and dew point when the
+  collection has them. With those the thickness of every layer follows from its own air (the hypsometric
+  equation, with the virtual temperature), so the heights are the model's; without them they are the ISA altitude
+  of the pressures, which is a few percent off where the air is colder or warmer than the standard atmosphere
+  (2–5% too high in a column with 2 °C at the ground). The lowest level is at 0 m. It loads no pressure field with the times, and the
+  scene keeps its shape from time to time, so the in-between frames of an animation stay on the graphics card;
+  the heights do not follow the terrain or the weather (model levels do: over mountains they are higher than
+  drawn). Evenly spaced, a cloud at 1 km is drawn as high as one at 15 km. When the heights cannot be loaded the levels stay evenly spaced and the status line says so.
+  Whenever levels are drawn at their height (this mode, *Pressure altitude*, pressure levels and heights) the map
+  under the data and the earth around it lie at 0 m, so a cloud at 500 m is 500 m above the map (or at the lowest
+  of the data, where that is below 0 m); with evenly spaced model levels they lie a little below the lowest level,
+  apart from each other, and at it while walking.
 - **Isosurface / volume.** The threshold values can be drawn as marching-cubes isosurfaces,
   as a ray-marched volume (soft band around each value, or fill above/below the first value),
   or both.
