@@ -405,8 +405,8 @@ be pasted under *Paste a cube URL* at the bottom of the panel.
     range. `cloudRh` sets the critical relative humidity.
   - *Clouds by plane – DINI (geoservices)*: the same clouds, seen from a plane that flies through them by itself
     (`tour: 'plane-slow'`, see *Fly around as a plane*), in the light of the shown time (`realLight: true`, see
-    *Realistic light*), without the grid cells (`gridCells: false`). It starts the animation (`play: true`) at
-    8 s per time (`frameTime: 8000`), which waits for the times that are not loaded yet.
+    *Realistic light*), without the grid cells (`gridCells: false`). It does not start the animation by itself; ▶
+    plays it at 8 s per time (`frameTime: 8000`), and waits for the times that are not loaded yet.
   - *Jet stream core on the globe – DINI (geoservices)*: the jet stream data on the globe, only the core of the
     jet stream (filled above 93.5 kt, density 0.83, vertical scale ×25), with the sun, moon, stars and star names,
     continuous in-between frames, seen from the south-east. Presets can set their own camera view

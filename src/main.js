@@ -309,10 +309,10 @@ const PRESETS = [
   // The same clouds from a plane: flying through them by itself, in the light of the time
   cloudsFromSpace({
     name: 'Clouds by plane – DINI (geoservices)',
-    description: 'The clouds moving with the wind on the globe, seen from a plane that flies through them by itself (Fly around as plane, slow), in the light there really is at the shown time (Realistic light), with the animation playing at 8 s per time: cloud fraction from temperature and dew point, filled above 80.5%, the model levels at their height, in true scale (vertical scale ×1), 150 km visibility. A time is some 18 MB to load, so the animation waits for the times it has not loaded yet.',
+    description: 'The clouds moving with the wind on the globe, seen from a plane that flies through them by itself (Fly around as plane, slow), in the light there really is at the shown time (Realistic light), 8 s per time when animating: cloud fraction from temperature and dew point, filled above 80.5%, the model levels at their height, in true scale (vertical scale ×1), 150 km visibility. A time is some 18 MB to load, so an animation waits for the times it has not loaded yet.',
     featured: true,
     gridCells: false, realLight: true, tour: 'plane-slow',
-    frameTime: 8000, play: true, // the animation starts, 8 s per time
+    frameTime: 8000, // 8 s per time when ▶ is pressed
     smooth: true, // always moving: 30 frames a second matter more than the last pixel of the clouds
   }),
 ];
